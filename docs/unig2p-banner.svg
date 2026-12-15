@@ -1,0 +1,98 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640" role="img" aria-label="UniG2P v0.1.0 Banner">
+  <style>
+    .sans { font-family: "LINE Seed JP", -apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino Sans", "Yu Gothic UI", "Noto Sans CJK JP", sans-serif; }
+    .mono { font-family: "JetBrains Mono", ui-monospace, "SFMono-Regular", "Cascadia Code", Consolas, monospace; }
+  </style>
+
+  <rect x="0" y="0" width="1280" height="640" fill="#ffffff"/>
+
+  <!-- Header -->
+  <text x="52" y="88" class="sans" font-size="46" font-weight="800" fill="#000000" letter-spacing="-1">UniG2P</text>
+  <text x="234" y="88" class="mono" font-size="22" font-weight="700" fill="#2563eb">v0.1.0</text>
+  <text x="1228" y="86" text-anchor="end" class="mono" font-size="16" font-weight="700" fill="#000000">Apache-2.0 · 64 Sparse MoE · 0 Loops</text>
+  <text x="52" y="124" class="sans" font-size="19" font-weight="700" fill="#000000">Multilingual G2P · 51 MB INT8 ONNX · 0 Dict · 6 Languages</text>
+
+  <!-- Left: Examples -->
+  <g transform="translate(52, 188)" class="sans">
+    <text x="0" y="0" font-size="14" font-weight="800" fill="#000000" letter-spacing="1.4">EXAMPLES</text>
+
+    <g transform="translate(0, 44)">
+      <text x="0" y="0" class="mono" font-size="15" font-weight="700" fill="#2563eb">JA pitch</text>
+      <text x="106" y="0" font-size="20" font-weight="700" fill="#000000">雨が降って、箸で橋の上の端を食べた。</text>
+      <text x="106" y="28" font-size="17" fill="#000000">あ'めが / ふ'って, / は'しで / はしの / うえの / はしお / た'べた.</text>
+    </g>
+
+    <g transform="translate(0, 128)">
+      <text x="0" y="0" class="mono" font-size="15" font-weight="700" fill="#2563eb">JA+ZH+KO</text>
+      <text x="106" y="0" font-size="20" font-weight="700" fill="#000000">今日は你好と안녕하세요と言った。</text>
+      <text x="106" y="28" font-size="17" fill="#000000">きょーわにーはおとあんにょんはせよといった.</text>
+    </g>
+
+    <g transform="translate(0, 212)">
+      <text x="0" y="0" class="mono" font-size="15" font-weight="700" fill="#2563eb">EN ipa</text>
+      <text x="106" y="0" font-size="20" font-weight="700" fill="#000000">He read the book yesterday.</text>
+      <text x="106" y="28" font-size="19" fill="#000000">ˈhi ˈɹɛd ˈðə ˈbʊk ˈjɛstɝˌdeɪ .</text>
+    </g>
+
+    <g transform="translate(0, 296)">
+      <text x="0" y="0" class="mono" font-size="15" font-weight="700" fill="#2563eb">ZH pinyin</text>
+      <text x="106" y="0" font-size="20" font-weight="700" fill="#000000">中国银行行长出席会议。</text>
+      <text x="106" y="28" class="mono" font-size="15" fill="#000000">zhong1 guo2 yin2 hang2 hang2 zhang3 chu1 xi2 hui4 yi4 。</text>
+    </g>
+  </g>
+
+  <!-- Right: Benchmarks + Latency -->
+  <g transform="translate(744, 188)" class="sans">
+    <text x="0" y="0" font-size="14" font-weight="800" fill="#000000" letter-spacing="1.4">BENCHMARKS</text>
+
+    <g transform="translate(0, 42)" font-size="16" font-weight="700">
+      <text x="0" y="0" fill="#000000">es_ipa_dict</text>
+      <rect x="186" y="-11" width="212" height="10" rx="5" fill="#e5e7eb"/>
+      <rect x="186" y="-11" width="212" height="10" rx="5" fill="#2563eb"/>
+      <text x="484" y="0" text-anchor="end" class="mono" font-size="16" font-weight="700" fill="#000000">100.0%</text>
+
+      <text x="0" y="36" fill="#000000">Override (6L)</text>
+      <rect x="186" y="25" width="212" height="10" rx="5" fill="#e5e7eb"/>
+      <rect x="186" y="25" width="211.1" height="10" rx="5" fill="#2563eb"/>
+      <text x="484" y="36" text-anchor="end" class="mono" font-size="16" font-weight="700" fill="#000000">99.58%</text>
+
+      <text x="0" y="72" fill="#000000">ja_ita</text>
+      <rect x="186" y="61" width="212" height="10" rx="5" fill="#e5e7eb"/>
+      <rect x="186" y="61" width="209.4" height="10" rx="5" fill="#2563eb"/>
+      <text x="484" y="72" text-anchor="end" class="mono" font-size="16" font-weight="700" fill="#000000">98.77%</text>
+
+      <text x="0" y="108" fill="#000000">zh_cpp_polyphone</text>
+      <rect x="186" y="97" width="212" height="10" rx="5" fill="#e5e7eb"/>
+      <rect x="186" y="97" width="202.9" height="10" rx="5" fill="#2563eb"/>
+      <text x="484" y="108" text-anchor="end" class="mono" font-size="16" font-weight="700" fill="#000000">95.70%</text>
+
+      <text x="0" y="144" fill="#000000">ja_jkyb_parakeet</text>
+      <rect x="186" y="133" width="212" height="10" rx="5" fill="#e5e7eb"/>
+      <rect x="186" y="133" width="199.0" height="10" rx="5" fill="#2563eb"/>
+      <text x="484" y="144" text-anchor="end" class="mono" font-size="16" font-weight="700" fill="#000000">93.85%</text>
+
+      <text x="0" y="180" fill="#000000">ko_ugtphon</text>
+      <rect x="186" y="169" width="212" height="10" rx="5" fill="#e5e7eb"/>
+      <rect x="186" y="169" width="194.3" height="10" rx="5" fill="#2563eb"/>
+      <text x="484" y="180" text-anchor="end" class="mono" font-size="16" font-weight="700" fill="#000000">91.65%</text>
+
+      <text x="0" y="216" fill="#000000">en_wiki_homograph</text>
+      <rect x="186" y="205" width="212" height="10" rx="5" fill="#e5e7eb"/>
+      <rect x="186" y="205" width="184.7" height="10" rx="5" fill="#2563eb"/>
+      <text x="484" y="216" text-anchor="end" class="mono" font-size="16" font-weight="700" fill="#000000">87.14%</text>
+    </g>
+
+    <g transform="translate(0, 322)">
+      <text x="0" y="0" font-size="14" font-weight="800" fill="#000000" letter-spacing="1.4">CPU 1-THREAD (p50)</text>
+
+      <text x="0" y="48" class="mono" font-size="29" font-weight="800" fill="#000000">7.97 ms</text>
+      <text x="0" y="72" font-size="14.5" font-weight="700" fill="#000000">JA 20ch</text>
+
+      <text x="166" y="48" class="mono" font-size="29" font-weight="800" fill="#000000">13.63 ms</text>
+      <text x="166" y="72" font-size="14.5" font-weight="700" fill="#000000">JA / EN 50ch</text>
+
+      <text x="332" y="48" class="mono" font-size="29" font-weight="800" fill="#000000">12.30 ms</text>
+      <text x="332" y="72" font-size="14.5" font-weight="700" fill="#000000">ZH 49ch</text>
+    </g>
+  </g>
+</svg>
