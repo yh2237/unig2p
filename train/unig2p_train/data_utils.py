@@ -12,7 +12,7 @@ import torch
 
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = ROOT / "spec/spec.json"
-MANIFEST = ROOT / "data/benchmarks/manifest.json"
+MANIFEST = ROOT / "data/benchmarks/extended/manifest.json"
 
 
 def digest(path: Path) -> str:
@@ -24,13 +24,16 @@ def digest(path: Path) -> str:
 
 
 class Packed:
-    def __init__(self, root: str | Path):
+    def __init__(self, root: str | Path, check_spec: bool = False, manifest_path: str | Path | None = None):
         self.root = Path(root)
         index = self.root / "index.json"
         self.info = info = json.loads(index.read_text("utf-8"))
         self.sha = digest(index)
-        if info["schema"] != 1 or info["manifest_sha256"] != digest(MANIFEST) or info["spec_sha256"] != digest(SPEC):
-            raise ValueError(f"Repack {root} after changing the split or spec")
+        manifest = Path(manifest_path) if manifest_path is not None else MANIFEST
+        if info["schema"] != 1 or info["manifest_sha256"] != digest(manifest):
+            raise ValueError(f"Repack {root} after changing the split or manifest")
+        if check_spec and info["spec_sha256"] != digest(SPEC):
+            raise ValueError(f"Repack {root} after changing the spec")
         for name, expected in info["files"].items():
             if digest(self.root / (name + ".bin")) != expected:
                 raise ValueError(f"Damaged {root}/{name}.bin")

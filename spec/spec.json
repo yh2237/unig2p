@@ -1,5 +1,5 @@
 {
-  "version": "0.1.1",
+  "version": "0.2.0",
   "normalization": "NFC",
   "encoder": {
     "vocab_size": 288,
@@ -23,7 +23,9 @@
       "pt": 20,
       "ko": 21,
       "fr": 22,
-      "de": 23
+      "de": 23,
+      "nl": 8,
+      "vi": 9
     },
     "formats": {
       "kana": 24,

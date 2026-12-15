@@ -1,5 +1,6 @@
 notes/
 .yomiyasu/
+build/
 data/
 runs/
 out/

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "unig2p"
-version = "0.1.0"
+version = "0.2.0"
 description = "Tokenizer-free, dictionary-free multilingual G2P model in a single INT8 ONNX file"
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -19,4 +19,4 @@ unig2p = "unig2p_cli:main"
 
 [tool.setuptools]
 package-dir = { "" = "runtime/python" }
-py-modules = ["unig2p_ort", "unig2p_cli"]
+py-modules = ["unig2p_ort", "unig2p_cli", "unig2p_norm"]

@@ -1,56 +1,52 @@
 # UniG2P
 
-UTF-8 の文字列から指定した形式の読みや音素列を生成する、スクラッチ構築の多言語 G2P モデルです。トークナイザや外部辞書を使わず、単一の非自己回帰（NAR）INT8 ONNX ファイルだけで高速に推論できます。
+UTF-8 の文字列から読みや音素列を生成する、多言語 G2P モデルです。単一の INT8 ONNX ファイル（51.08 MB）だけで動き、トークナイザや外部辞書（MeCab、OpenJTalk、CMUdict、espeak-ng など）を必要としません。
 
-- 単一の INT8 ONNX ファイル（51.07 MB、外部テンソル 0、Loop ノード 0）で動作し、MeCab や OpenJTalk、espeak-ng、CMUdict などの外部辞書や形態素解析器を読み込みません。
-- トークン単位 Top-1 Sparse MoE（64 エキスパート / 48.8M パラメータ）と 6x アップサンプル CTC の単一パス非自己回帰アーキテクチャにより、CPU 1-thread・batch 1 の条件で 50 文字の自然文を 15 ms 未満で処理できます（日本語 13.63 ms、英語 13.64 ms、中国語 12.30 ms）。
-- 日本語 (`ja`)、英語 (`en`)、中国語 (`zh`)、韓国語 (`ko`)、スペイン語 (`es`)、ポルトガル語 (`pt`) の 6 言語に対応します。入力言語の指定は不要で、出力先の `--lang` と `--fmt` だけを指定します。
-- 日英中韓の異言語混在（コードスイッチング）に対応し、`--lang ja --fmt kana_pron` で `OpenAIのChatGPTとPython` や `今日は你好と안녕하세요と言った。` のような入力を単一パスで自然に変換できます。
-- 日本語の数字・日付・時刻・助数詞やピッチアクセント（`kana_accent`）にも対応します（Apache-2.0 で公開されている Google Mecari の蒸留データを使用）。
-- 推論時のインライン読み指定（override）に対応し、固有名詞や造語の読みを複数指定できます。合成ストレステスト（held-out `check` 1,189 スパン）で 99.58%（`ja/kana`・`ja/kana_pron`・`zh/pinyin`・`ko/ipa`・`es/ipa` は 100.00%）の一致率を確認しています。
-- 学習データと教師モデルは 100% Apache-2.0、MIT、Public Domain の公開資料を使用しています。コードとモデル重みは Apache License 2.0 で提供します。
+- `ja`, `en`, `zh`, `ko`, `es`, `pt`, `fr`, `de`, `nl`, `vi` の 10 言語に対応します。入力言語の指定は不要で、出力の `--lang` と `--fmt` だけを選びます。
+- 非自己回帰 6x-CTC + 64 Sparse MoE（Loop ノード 0）により、CPU 1 スレッドで 20 文字文を 9.2 ms、50 文字文を 14.2 ms で処理します。
+- 192 文字を超える長文の自動分割、数字・通貨・時刻・郵便番号の軽量正規化、インライン読み指定（override）、日英中韓のコードスイッチングに対応します。
+- 学習データと教師モデルは Apache-2.0 / MIT / Public Domain のみを使用し、コードと重みは Apache License 2.0 で公開しています。
 
-## 評価結果
+## 評価結果（v0.2.0）
 
-v0.1.0 の主要評価結果です。各データセットの出典と採点仕様は [docs/benchmarks.md](docs/benchmarks.md) にまとめています。
+単一ファイル `unig2p.int8.onnx`（51.08 MB）の held-out 評価です。出典と採点条件は [docs/benchmarks.md](docs/benchmarks.md) を参照してください。
 
-| スイート | 指標 | v0.1.0 (NAR) |
+| スイート | 指標 | v0.2.0 |
 | :--- | :--- | :---: |
 | `es_ipa_dict` (1,000) | 1 - PER | 100.00% |
-| `pt_ipa_dict` (1,000) | 1 - PER | 99.45% |
-| `ja_ita` (420) | 1 - kana CER | 98.77% |
-| `ja_jsut` (2,831) | 1 - kana CER | 97.98% |
-| `ja_rohan` (4,146) | 1 - kana CER | 97.82% |
-| `zh_cpp_polyphone` (1,000) | Target accuracy | 95.70% |
-| `ko_ipa_dict` (1,000) | 1 - PER | 95.20% |
-| `ja_jvs_nonpara` (1,000) | 1 - CER | 95.02% |
-| `ja_jkyb_parakeet` (2,000) | Hit accuracy | 93.85% |
-| `zh_aishell3` (23,941) | 1 - toned syllable ER | 93.03% |
-| `ja_ipa_dict` (1,000) | 1 - PER | 92.41% |
-| `en_ipa_dict` (1,000) | 1 - PER | 91.73% |
-| `ko_ugtphon` (272) | 1 - IPA CER | 91.65% |
-| `en_cmudict_oov` (2,000) | 1 - PER | 89.35% |
-| `en_wiki_homograph` (全 1,602 問) | 2-choice acc | 87.14% |
-| `en_sig21` (1,806) | 1 - PER | 84.90% |
-| Override ストレステスト (1,189 spans) | Span exact | 99.58% |
+| `vi_ipa_dict` (1,000) | 1 - PER | 99.92% |
+| `pt_ipa_dict` (1,000) | 1 - PER | 99.52% |
+| `fr_ipa_dict` (1,000) | 1 - PER | 99.32% |
+| `ja_ita` (420) | 1 - kana CER | 98.78% |
+| `ko_ipa_dict` (1,000) | 1 - PER | 98.60% |
+| `ja_jsut` (2,831) | 1 - kana CER | 98.13% |
+| `ja_rohan` (4,146) | 1 - kana CER | 97.88% |
+| `nl_ipa_dict` (1,000) | 1 - PER | 96.75% |
+| `de_ipa_dict` (1,000) | 1 - PER | 96.57% |
+| `zh_cpp_polyphone` (1,000) | Target accuracy | 96.10% |
+| `ja_jvs_nonpara` (1,000) | 1 - CER | 95.35% |
+| `zh_aishell3` (23,941) | 1 - toned syllable ER | 94.78% |
+| `ja_jkyb_parakeet` (2,000) | Hit accuracy | 93.60% |
+| `ko_ugtphon` (272) | 1 - IPA CER | 93.27% |
+| `ja_ipa_dict` (1,000) | 1 - PER | 92.67% |
+| `en_ipa_dict` (1,000) | 1 - PER | 91.90% |
+| `en_cmudict_oov` (2,000) | 1 - PER | 90.56% |
+| `en_wiki_homograph` (500) | 2-choice acc | 88.80% |
+| `en_sig21` (1,806) | 1 - PER | 84.87% |
+| Override check (1,189 spans) | Span exact | 99.58% |
 
 ## モデル仕様と推論速度
 
 | 項目 | 値 |
 | :--- | :--- |
-| アーキテクチャ | UniG2P-NAR (8L Encoder / 64 Sparse MoE Experts / 6x-CTC + 2L Refiner, 48.8M params) |
-| ファイルサイズ | 51,072,877 bytes (51.07 MB) |
-| SHA-256 | `88b91e77eafc5583b5e098d3cbefa691a32b6bdcb69cf0aec43709770990ccc0` |
-| 日本語 20 文字自然文 (`JA20`) | 7.97 ms (CPU 1-thread 中央値) |
-| 日本語 50 文字自然文 (`JA50`) | 13.63 ms (CPU 1-thread 中央値) |
-| 英語 20 文字自然文 (`EN20`) | 8.69 ms (CPU 1-thread 中央値) |
-| 英語 50 文字自然文 (`EN50`) | 13.64 ms (CPU 1-thread 中央値) |
-| 中国語 24 文字 `pinyin` (`ZH24`) | 9.25 ms (CPU 1-thread 中央値) |
-| 中国語 49 文字 `pinyin` (`ZH49`) | 12.30 ms (CPU 1-thread 中央値) |
+| モデル | UniG2P-NAR (8L Encoder / 64 Sparse MoE / 6x-CTC + 2L Refiner, 48.8M params) |
+| サイズ | 51,081,871 bytes (51.08 MB) |
+| SHA-256 | `24372deed1913ca00fd88b8718b0b5bbbd1196db022ad93b1a962326b5447021` |
+| CPU 1-thread p50 | 20ch 固定: 7.43 ms / 20ch 自然文: 9.22 ms / 50ch 自然文: 14.20 ms |
 
-## インストールと使い方
+## 使い方
 
-Python 3.10 以上と `numpy`、`onnxruntime` が必要です。リポジトリ直下で次のコマンドを実行してインストールします。
+Python 3.10 以上、`numpy`、`onnxruntime` で動きます。
 
 ```powershell
 pip install -e .
@@ -58,43 +54,49 @@ pip install -e .
 
 ### CLI
 
-インストール後は `unig2p` コマンドから推論を実行できます。
-
 ```powershell
-unig2p --model out/unig2p-v0.1.0/unig2p.int8.onnx --lang ja --fmt kana_pron "今日は図書館に行く。"
-unig2p --model out/unig2p-v0.1.0/unig2p.int8.onnx --lang ja --fmt kana_pron "2026年12月15日に3冊買った。"
-unig2p --model out/unig2p-v0.1.0/unig2p.int8.onnx --lang ja --fmt kana_accent "雨が降って、箸で橋の上の端を食べた。"
-unig2p --model out/unig2p-v0.1.0/unig2p.int8.onnx --lang ja --fmt kana_pron "今日は你好と안녕하세요と言った。"
-unig2p --model out/unig2p-v0.1.0/unig2p.int8.onnx --lang ja --fmt kana_pron --override "図書館=ほんのいえ" "今日は図書館に行く。"
-unig2p --model out/unig2p-v0.1.0/unig2p.int8.onnx --lang en --fmt ipa "He read the book yesterday."
-unig2p --model out/unig2p-v0.1.0/unig2p.int8.onnx --lang zh --fmt pinyin "中国银行行长出席会议。"
+unig2p --model out/unig2p-v0.2.0/unig2p.int8.onnx --lang ja --fmt kana_pron "今日は図書館に行く。"
+# => きょーわとしょかんにいく.
+
+unig2p --model out/unig2p-v0.2.0/unig2p.int8.onnx --lang ja --fmt kana_accent "雨が降って、箸で橋の上の端を食べた。"
+# => あ'めが / ふ'って, / は'しで / はしの / うえの / はしお / た'べた.
+
+unig2p --model out/unig2p-v0.2.0/unig2p.int8.onnx --lang ja --fmt kana_pron "今日は你好と안녕하세요と言った。"
+# => きょーわにーはおとあんにょんはせよといった.
+
+unig2p --model out/unig2p-v0.2.0/unig2p.int8.onnx --lang ja --fmt kana_pron --override "図書館=ほんのいえ" "今日は図書館に行く。"
+# => きょーわほんのいえにいく.
+
+unig2p --model out/unig2p-v0.2.0/unig2p.int8.onnx --lang en --fmt ipa "He read the book yesterday."
+# => ˈhi ɹɛd ðə bʊk ˈjɛstɚdeɪ .
+
+unig2p --model out/unig2p-v0.2.0/unig2p.int8.onnx --lang zh --fmt pinyin "中国银行行长出席会议。"
+# => zhong1 guo2 yin2 hang2 hang2 zhang3 chu1 xi2 hui4 yi4 。
+
+unig2p --model out/unig2p-v0.2.0/unig2p.int8.onnx --lang fr --fmt ipa "bonjour"
+# => bɔ̃ʒuʁ
 ```
 
-パッケージをインストールせずに直接実行するときは、`runtime/python/unig2p_cli.py` を指定します。
-
-```powershell
-python -X utf8 runtime/python/unig2p_cli.py --model out/unig2p-v0.1.0/unig2p.int8.onnx --lang ja --fmt kana_pron "今日は図書館に行く。"
-```
-
-- `--lang`: 出力先の言語（`ja`, `en`, `zh`, `ko`, `es`, `pt`）
-- `--fmt`: 出力形式（`kana_pron`, `kana`, `kana_accent`, `ipa`, `arpabet`, `pinyin`, `pinyin_pron` など）
-- `--override`: `表記=読み` の組を 1 回の実行で複数指定可能
-- 本文の省略時: 標準入力を 1 行ずつ処理
+- `--lang`: `ja`, `en`, `zh`, `ko`, `es`, `pt`, `fr`, `de`, `nl`, `vi`
+- `--fmt`: `kana_pron`, `kana`, `kana_accent`, `ipa`, `arpabet`, `pinyin`, `pinyin_pron`, `hangul_pron`, `romaji`
+- `--override`: `表記=読み`（複数指定可）
+- `--stdin`（または本文省略）: 標準入力を 1 行ずつ変換
 
 ### Python API
 
 ```python
 from unig2p_ort import OverrideRule, UniG2POnnx
 
-g2p = UniG2POnnx.from_file("out/unig2p-v0.1.0/unig2p.int8.onnx")
+g2p = UniG2POnnx.from_file("out/unig2p-v0.2.0/unig2p.int8.onnx")
 print(g2p.predict("今日は図書館に行く。", "ja", "kana_pron"))
 print(g2p.predict("今日は図書館に行く。", "ja", "kana_pron", [OverrideRule("図書館", "ほんのいえ")]))
+print(g2p.predict_batch(["bonjour", "merci"], "fr", "ipa"))
 ```
 
 ## 関連資料
 
-- [アーキテクチャ設計（UniG2P-NAR）](docs/architecture.md)
-- [評価ベンチマークの仕様と出典](docs/benchmarks.md)
+- [アーキテクチャ](docs/architecture.md)
+- [評価ベンチマーク](docs/benchmarks.md)
 
 ## ライセンス
 

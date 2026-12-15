@@ -20,14 +20,24 @@ def main():
     parser.add_argument("--lang", required=True, help="Target language, e.g. ja or en")
     parser.add_argument("--fmt", required=True, help="Output format, e.g. kana_pron or ipa")
     parser.add_argument("--override", action="append", default=[], type=parse_rule, metavar="SURFACE=READING")
+    parser.add_argument("--stdin", action="store_true", help="Read one utterance per line from stdin")
     parser.add_argument("text", nargs="?", help="Omit to read one utterance per line from stdin")
     args = parser.parse_args()
+    if args.stdin and args.text is not None:
+        parser.error("Provide either TEXT or --stdin, not both")
+    for stream in (sys.stdin, sys.stdout):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            try:
+                reconfigure(encoding="utf-8")
+            except (OSError, ValueError):
+                pass
     try:
         engine = UniG2POnnx.from_file(args.model)
         if args.lang not in engine.langs or args.fmt not in engine.formats:
             parser.error("Unknown control. Languages: " + ", ".join(engine.langs) +
                          ". Formats: " + ", ".join(engine.formats))
-        lines = [args.text] if args.text is not None else sys.stdin
+        lines = sys.stdin if (args.stdin or args.text is None) else [args.text]
         for i, line in enumerate(lines, start=1):
             text = line.rstrip("\r\n")
             try:

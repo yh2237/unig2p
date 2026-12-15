@@ -59,6 +59,7 @@ def main() -> None:
     parser.add_argument("--predictions", type=Path, help="Write per-example generated text")
     parser.add_argument("--only", nargs="+", help="Subset of names for diagnostics")
     parser.add_argument("--full", action="store_true", help="All JKYB, JVS, Wiki and CPP rows")
+    parser.add_argument("--split", choices=("dev", "test"), default="test", help="Held-out split for dictionary suites")
     parser.add_argument("--size", type=str, default="")
     parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--jkyb-limit", type=int, default=2000)
@@ -112,6 +113,15 @@ def main() -> None:
 
     bench_dir = ROOT / "data" / "benchmarks"
     results: dict[str, dict] = {}
+    skipped: set[str] = set()
+
+    def test_only_section(name: str) -> bool:
+        if args.split != "test":
+            if selected(name):
+                skipped.add(name)
+                print(f"{name:20s} | SKIPPED (test-only suite; --split dev)", flush=True)
+            return False
+        return selected(name)
 
     # 1. Standard PER/CER suites
     std_suites = [
@@ -120,6 +130,10 @@ def main() -> None:
         ("pt_ipa_dict", bench_dir / "pt_ipa_dict.jsonl", "per", 0),
         ("ja_ipa_dict", bench_dir / "ja_ipa_dict.jsonl", "per", 0),
         ("en_ipa_dict", bench_dir / "en_ipa_dict.jsonl", "per", 0),
+        ("fr_ipa_dict", bench_dir / "fr_ipa_dict.jsonl", "per", 0),
+        ("de_ipa_dict", bench_dir / "de_ipa_dict.jsonl", "per", 0),
+        ("nl_ipa_dict", bench_dir / "nl_ipa_dict.jsonl", "per", 0),
+        ("vi_ipa_dict", bench_dir / "vi_ipa_dict.jsonl", "per", 0),
         ("en_cmudict_oov", bench_dir / "en_cmudict_oov.jsonl", "per", 0),
         ("zh_ipa_dict", bench_dir / "zh_ipa_dict.jsonl", "per", 0),
         ("ja_jvs_nonpara", bench_dir / "ja_jvs_nonpara.jsonl", "cer", 0 if args.full else 1000),
@@ -127,6 +141,19 @@ def main() -> None:
     for name, path, metric, lim in std_suites:
         if not selected(name):
             continue
+        lang = name.split("_", 1)[0]
+        if lang not in codec.langs:
+            skipped.add(name)
+            print(f"{name:20s} | SKIPPED (lang {lang!r} not in spec)", flush=True)
+            continue
+        if args.split == "dev":
+            path = path.with_name(path.stem + "_dev.jsonl")
+        if not path.is_file():
+            if args.split == "dev":
+                skipped.add(name)
+                print(f"{name:20s} | SKIPPED (no dev split)", flush=True)
+                continue
+            raise FileNotFoundError(path)
         rows = load_jsonl(path, lim)
         preds = run_suite(name, rows)
         cer_e = cer_n = per_e = per_n = em = 0
@@ -154,7 +181,7 @@ def main() -> None:
 
     # 2. JKYB-Parakeet (target natural_readings hit + CER)
     jkyb_path = bench_dir / "ja_jkyb_parakeet.jsonl"
-    if selected(jkyb_path.stem):
+    if test_only_section(jkyb_path.stem):
         rows = load_jsonl(jkyb_path, args.jkyb_limit)
         preds = run_suite(jkyb_path.stem, rows)
         hits = cer_e = cer_n = 0
@@ -175,7 +202,7 @@ def main() -> None:
 
     # 3. English Wiki Homograph (2-choice expected vs alt edit distance)
     wh_path = bench_dir / "en_wiki_homograph.jsonl"
-    if selected(wh_path.stem):
+    if test_only_section(wh_path.stem):
         rows = load_jsonl(wh_path, args.wh_limit)
         preds = run_suite(wh_path.stem, rows)
         hits = 0
@@ -198,7 +225,7 @@ def main() -> None:
 
     # 3b. ja_tts_g2p_bench (2-choice expected vs alt edit distance + EM)
     tts_path = bench_dir / "ja_tts_g2p_bench.jsonl"
-    if selected(tts_path.stem):
+    if test_only_section(tts_path.stem):
         rows = load_jsonl(tts_path)
         preds = run_suite(tts_path.stem, rows)
         hits = em = 0
@@ -219,7 +246,7 @@ def main() -> None:
 
     # 4. zh_cpp_polyphone (syllable containment)
     zh_path = bench_dir / "zh_cpp_polyphone.jsonl"
-    if selected(zh_path.stem):
+    if test_only_section(zh_path.stem):
         rows = load_jsonl(zh_path, args.zh_poly_limit)
         preds = run_suite(zh_path.stem, rows)
         hits = 0
@@ -236,7 +263,7 @@ def main() -> None:
 
     # 5. eval_cases.jsonl (smoke + override compliance)
     ev_path = ROOT / "spec" / "eval_cases.jsonl"
-    if selected(ev_path.stem):
+    if test_only_section(ev_path.stem):
         rows = load_jsonl(ev_path)
         preds = run_suite(ev_path.stem, rows)
         ovr_ok = ovr_tot = cer_e = cer_n = 0
@@ -256,8 +283,9 @@ def main() -> None:
         }
         print(f"{'eval_cases':20s} | N={len(rows):5d} | CER={cer_e/cer_n*100:6.2f}% | OVR={ovr_ok/max(ovr_tot,1)*100:6.2f}%", flush=True)
 
-    if args.only and set(args.only) != set(results):
-        raise ValueError(f"Unknown suite names: {set(args.only) - set(results)}")
+    unknown = set(args.only or ()) - set(results) - skipped
+    if unknown:
+        raise ValueError(f"Unknown suite names: {unknown}")
     if args.predictions:
         args.predictions.parent.mkdir(parents=True, exist_ok=True)
         with args.predictions.open("w", encoding="utf-8", newline="\n") as stream:

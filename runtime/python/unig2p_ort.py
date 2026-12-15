@@ -11,6 +11,80 @@ from typing import Sequence
 
 import numpy as np
 
+from unig2p_norm import normalize_for_g2p
+
+
+_ARPA_VOWELS = frozenset(
+    ("AA", "AE", "AH", "AO", "AW", "AY", "EH", "ER", "EY", "IH", "IY", "OW", "OY", "UH", "UW")
+)
+_ARPA_CONSONANTS = frozenset(
+    ("B", "CH", "D", "DH", "F", "G", "HH", "JH", "K", "L", "M", "N", "NG", "P", "R", "S", "SH", "T", "TH", "V", "W", "Y", "Z", "ZH")
+)
+_ARPA_PUNCT = frozenset(("/", ".", ",", "!", "?", ";", ":", "-", "'", '"', "(", ")"))
+_ARPA_VALID = _ARPA_CONSONANTS | frozenset(f"{v}{s}" for v in _ARPA_VOWELS for s in ("0", "1", "2")) | _ARPA_PUNCT
+_ARPA_FIX = {
+    "EE0": ("IY0",), "EE1": ("IY1",), "EE2": ("IY2",),
+    "EA0": ("IY0",), "EA1": ("IY1",), "EA2": ("IY2",),
+    "AR0": ("AA0", "R"), "AR1": ("AA1", "R"), "AR2": ("AA2", "R"),
+    "E0": ("EH0",), "E1": ("EH1",), "E2": ("EH2",),
+    "A0": ("AH0",), "A1": ("AH1",), "A2": ("AH2",),
+    "I0": ("IH0",), "I1": ("IH1",), "I2": ("IH2",),
+    "O0": ("OW0",), "O1": ("OW1",), "O2": ("OW2",),
+    "U0": ("UH0",), "U1": ("UH1",), "U2": ("UH2",),
+    "J": ("JH",), "H": ("HH",), "C": ("K",), "Q": ("K",),
+    "X": ("K", "S"), "KH": ("K",), "NY": ("N", "Y"), "SY": ("S", "Y"),
+}
+_ARPA_PIECES = sorted(
+    set(_ARPA_VALID) | set(_ARPA_VOWELS) | set(_ARPA_FIX.keys()),
+    key=len,
+    reverse=True,
+)
+
+
+def repair_arpabet(text: str) -> str:
+    """Dictionary-free ARPAbet grammar repair for rare CTC spacing/stress glitches."""
+    if not text:
+        return text
+    out: list[str] = []
+    for raw in text.split():
+        if raw in _ARPA_VALID:
+            out.append(raw)
+            continue
+        tok = raw.upper()
+        if tok in _ARPA_VALID:
+            out.append(tok)
+            continue
+        if tok in _ARPA_VOWELS:
+            out.append(tok + "0")
+            continue
+        if tok in _ARPA_FIX:
+            out.extend(_ARPA_FIX[tok])
+            continue
+        # Strip misplaced stress digit on a consonant (e.g. Y0 -> Y)
+        if len(tok) >= 2 and tok[-1] in "012" and tok[:-1] in _ARPA_CONSONANTS:
+            out.append(tok[:-1])
+            continue
+        # Longest-match greedy segmentation of merged tokens (e.g. LAH0 -> L AH0, SHY -> SH Y)
+        i, n = 0, len(tok)
+        seg: list[str] = []
+        while i < n:
+            matched = False
+            for piece in _ARPA_PIECES:
+                if tok.startswith(piece, i):
+                    if piece in _ARPA_VALID:
+                        seg.append(piece)
+                    elif piece in _ARPA_VOWELS:
+                        seg.append(piece + "0")
+                    elif piece in _ARPA_FIX:
+                        seg.extend(_ARPA_FIX[piece])
+                    i += len(piece)
+                    matched = True
+                    break
+            if not matched:
+                i += 1
+        out.extend(seg)
+    return " ".join(out)
+
 
 def text_segments(text: str, lang: str, fmt: str):
     """Return (separator, text) pairs. Keep every input character.
@@ -191,7 +265,7 @@ class UniG2POnnx:
 
         def flush() -> None:
             if buf:
-                out.append(buf.decode("utf-8", errors="replace"))
+                out.append(buf.decode("utf-8", errors="ignore"))
                 buf.clear()
 
         for tid in ids:
@@ -317,6 +391,198 @@ class UniG2POnnx:
             generated = [x for tok in generated for x in (next(pending, ()) if tok == marker else (tok,))]
         return generated
 
+    def _build_chunk_units(
+        self, text: str, overrides: Sequence[OverrideRule] | None = None
+    ) -> list[tuple[str, int, bool]]:
+        """Return (surface_piece, slot_cost, is_override) atomic units for chunking."""
+        if not overrides:
+            return [(ch, 1, False) for ch in text]
+        rules = sorted(
+            [
+                OverrideRule(self._norm(r.surface), self._norm(r.reading))
+                for r in overrides
+                if r.surface
+            ],
+            key=lambda r: len(r.surface),
+            reverse=True,
+        )
+        units: list[tuple[str, int, bool]] = []
+        i, n = 0, len(text)
+        while i < n:
+            hit = next((r for r in rules if text.startswith(r.surface, i)), None)
+            if hit is not None:
+                cost = len(hit.surface) + len(hit.reading) + 3
+                units.append((hit.surface, cost, True))
+                i += len(hit.surface)
+            else:
+                units.append((text[i], 1, False))
+                i += 1
+        return units
+
+    def _plan_chunks_from_units(
+        self, text: str, units: Sequence[tuple[str, int, bool]]
+    ) -> tuple[list[str], list[str]]:
+        """Split normalized text into encoder-sized chunks and boundary separators.
+
+        Override spans are atomic, and boundaries prefer newlines, sentence
+        terminators, clause punctuation, whitespace, then hard character cuts.
+        """
+        budget = self.enc_max_len - 4  # <bos>, <lang>, <fmt>, <eos>
+        if budget < 1:
+            raise ValueError(f"Encoder max_len {self.enc_max_len} is too small to encode text.")
+        n = len(units)
+        cost_prefix = [0] * (n + 1)
+        offsets = [0] * (n + 1)
+        for i, (piece, cost, _) in enumerate(units):
+            cost_prefix[i + 1] = cost_prefix[i] + cost
+            offsets[i + 1] = offsets[i] + len(piece)
+        if cost_prefix[n] <= budget:
+            return [text], [""]
+
+        sentence_end = set("。！？.!?")
+        clause_end = set("、，,;；:")
+        trail_quotes = set("\"'”’」』）)]】》〉〕")
+
+        def choose_boundary(start: int, max_end: int) -> int:
+            # 1) newline
+            for k in range(max_end, start, -1):
+                end = offsets[k]
+                if end > offsets[start] and text[end - 1] == "\n":
+                    return k
+            # 2) sentence terminator (+ optional trailing whitespace/quotes)
+            for k in range(max_end, start, -1):
+                j = offsets[k] - 1
+                while j >= offsets[start] and (
+                    text[j].isspace() or text[j] in trail_quotes
+                ):
+                    j -= 1
+                if j >= offsets[start] and text[j] in sentence_end:
+                    return k
+            # 3) clause punctuation (+ optional trailing whitespace)
+            for k in range(max_end, start, -1):
+                j = offsets[k] - 1
+                while j >= offsets[start] and text[j].isspace():
+                    j -= 1
+                if j >= offsets[start] and text[j] in clause_end:
+                    return k
+            # 4) whitespace
+            for k in range(max_end, start, -1):
+                end = offsets[k]
+                if (end > offsets[start] and text[end - 1].isspace()) or (
+                    end < len(text) and text[end].isspace()
+                ):
+                    return k
+            # 5) hard character boundary
+            return max_end
+
+        chunks: list[str] = []
+        separators: list[str] = []
+        start = 0
+        while start < n:
+            max_end = start
+            while (
+                max_end < n
+                and cost_prefix[max_end + 1] - cost_prefix[start] <= budget
+            ):
+                max_end += 1
+            if max_end == start:
+                piece, cost, is_override = units[start]
+                if is_override:
+                    raise ValueError(
+                        f"Override span {piece!r} requires {cost} encoder slots, "
+                        f"exceeding the per-chunk budget of {budget}. "
+                        "Use a shorter override reading."
+                    )
+                raise ValueError(f"Encoder max_len {self.enc_max_len} is too small to encode text.")
+            k = n if max_end == n else choose_boundary(start, max_end)
+            chunk_end = k
+            sep_parts: list[str] = []
+            while (
+                chunk_end > start
+                and not units[chunk_end - 1][2]
+                and units[chunk_end - 1][0].isspace()
+            ):
+                sep_parts.append(units[chunk_end - 1][0])
+                chunk_end -= 1
+            sep_parts.reverse()
+            next_start = k
+            while (
+                next_start < n
+                and not units[next_start][2]
+                and units[next_start][0].isspace()
+            ):
+                sep_parts.append(units[next_start][0])
+                next_start += 1
+            if chunk_end == start:
+                # The candidate chunk is whitespace-only; keep it intact.
+                chunk_end = k
+                sep_parts = []
+                next_start = k
+            chunk_text = "".join(unit[0] for unit in units[start:chunk_end])
+            sep = "".join(sep_parts)
+            chunks.append(chunk_text)
+            separators.append(sep)
+            start = next_start
+        return chunks, separators
+
+    def _plan_chunks(
+        self, text: str, overrides: Sequence[OverrideRule] | None = None
+    ) -> tuple[list[str], list[str]]:
+        text = self._norm(text)
+        return self._plan_chunks_from_units(
+            text, self._build_chunk_units(text, overrides)
+        )
+
+    @staticmethod
+    def _join_chunk_outputs(outputs: Sequence[str], separators: Sequence[str]) -> str:
+        if not outputs:
+            return ""
+        result = outputs[0]
+        for sep, nxt in zip(separators, outputs[1:]):
+            if not sep:
+                result += nxt
+                continue
+            if "\n" in sep or "\r" in sep:
+                glue = sep
+                if result.endswith(("\n", "\r")):
+                    glue = glue.replace("\r", "").replace("\n", "")
+                if nxt.startswith(("\n", "\r")):
+                    glue = glue.replace("\r", "").replace("\n", "")
+                result += glue + nxt
+            else:
+                glue = sep
+                prev_ws = bool(result) and result[-1].isspace()
+                next_ws = bool(nxt) and nxt[0].isspace()
+                if prev_ws:
+                    glue = glue.lstrip()
+                if next_ws:
+                    glue = glue.rstrip()
+                if prev_ws and next_ws and not glue:
+                    nxt = nxt.lstrip()
+                result += glue + nxt
+        if len(separators) >= len(outputs):
+            result += separators[len(outputs) - 1]
+        return result
+
+    def _predict_chunks(
+        self,
+        chunks: Sequence[str],
+        separators: Sequence[str],
+        lang: str,
+        fmt: str,
+        overrides: Sequence[OverrideRule] | None,
+        max_len: int | None,
+    ) -> str:
+        outputs = [
+            self._decode_ids(
+                self.generate_ids(chunk, lang, fmt, overrides=overrides, max_len=max_len)
+            )
+            if chunk
+            else ""
+            for chunk in chunks
+        ]
+        return self._join_chunk_outputs(outputs, separators)
+
     def predict(
         self,
         text: str,
@@ -324,10 +590,74 @@ class UniG2POnnx:
         fmt: str,
         overrides: Sequence[OverrideRule] | None = None,
         max_len: int | None = None,
+        normalize: bool = True,
     ) -> str:
+        if not text:
+            return ""
+        if normalize and self.is_nar:
+            text = normalize_for_g2p(text, lang, fmt, overrides=overrides)
+        budget = self.enc_max_len - 4  # <bos>, <lang>, <fmt>, <eos>
         if not overrides and (lang, fmt) == ("ko", "ipa"):
-            return "".join(
-                sep + self._decode_ids(self.generate_ids(part, lang, fmt, max_len=max_len))
-                for sep, part in text_segments(text, lang, fmt)
+            parts: list[str] = []
+            for sep, part in text_segments(text, lang, fmt):
+                if len(self._norm(part)) <= budget:
+                    decoded = self._decode_ids(
+                        self.generate_ids(part, lang, fmt, max_len=max_len)
+                    )
+                else:
+                    chunks, separators = self._plan_chunks(part, None)
+                    decoded = self._predict_chunks(
+                        chunks, separators, lang, fmt, None, max_len
+                    )
+                parts.append(sep + decoded)
+            return "".join(parts)
+        normalized = self._norm(text)
+        if not overrides:
+            if len(normalized) <= budget:
+                res = self._decode_ids(
+                    self.generate_ids(text, lang, fmt, max_len=max_len)
+                )
+            else:
+                chunks, separators = self._plan_chunks_from_units(
+                    normalized, self._build_chunk_units(normalized, None)
+                )
+                res = self._predict_chunks(
+                    chunks, separators, lang, fmt, None, max_len
+                )
+            if fmt == "arpabet" and self.is_nar:
+                return repair_arpabet(res)
+            return res
+        units = self._build_chunk_units(normalized, overrides)
+        if sum(cost for _, cost, _ in units) <= budget:
+            return self._decode_ids(
+                self.generate_ids(
+                    text, lang, fmt, overrides=overrides, max_len=max_len
+                )
             )
-        return self._decode_ids(self.generate_ids(text, lang, fmt, overrides=overrides, max_len=max_len))
+        chunks, separators = self._plan_chunks_from_units(normalized, units)
+        return self._predict_chunks(
+            chunks, separators, lang, fmt, overrides, max_len
+        )
+
+    def predict_batch(
+        self,
+        texts: Sequence[str],
+        lang: str,
+        fmt: str,
+        overrides: Sequence[OverrideRule] | None = None,
+        max_len: int | None = None,
+        normalize: bool = True,
+    ) -> list[str]:
+        return [
+            self.predict(
+                text,
+                lang,
+                fmt,
+                overrides=overrides,
+                max_len=max_len,
+                normalize=normalize,
+            )
+            if text
+            else ""
+            for text in texts
+        ]

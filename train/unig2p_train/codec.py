@@ -183,7 +183,7 @@ class UniG2PCodec:
 
         def flush_bytes() -> None:
             if byte_buf:
-                out.append(byte_buf.decode("utf-8", errors="replace"))
+                out.append(byte_buf.decode("utf-8", errors="ignore"))
                 byte_buf.clear()
 
         for tok_id in ids:
