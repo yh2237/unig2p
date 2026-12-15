@@ -1,0 +1,17 @@
+{"id": "ja_kana_01", "lang": "ja", "fmt": "kana", "category": "ja_furigana", "text": "今日はいい天気ですね。", "expected": "きょうはいいてんきですね."}
+{"id": "ja_pron_01", "lang": "ja", "fmt": "kana_pron", "category": "ja_pron", "text": "今日はいい天気ですね。", "expected": "きょーわいいてんきですね."}
+{"id": "ja_kana_02", "lang": "ja", "fmt": "kana", "category": "ja_furigana", "text": "昨日、学校へ行った。", "expected": "きのう,がっこうへいった."}
+{"id": "ja_pron_02", "lang": "ja", "fmt": "kana_pron", "category": "ja_pron", "text": "昨日、学校へ行った。", "expected": "きのー,がっこーえいった."}
+{"id": "ja_ctx_03", "lang": "ja", "fmt": "kana", "category": "ja_context", "text": "日本語の勉強を1日3時間行う。", "expected": "にほんごのべんきょうをいちにちさんじかんおこなう."}
+{"id": "ja_mix_01", "lang": "ja", "fmt": "kana_pron", "category": "ja_mixed_en", "text": "GitHubでUtauTTSのREADMEを読む。", "expected": "ぎっとはぶでうたうてぃーてぃーえすのりーどみーおよむ."}
+{"id": "ja_mix_02", "lang": "ja", "fmt": "kana", "category": "ja_mixed_num", "text": "2026年12月5日の価格は1,980円です。", "expected": "にせんにじゅうろくねんじゅうにがついつかのかかくはせんきゅうひゃくはちじゅうえんです."}
+{"id": "ja_mix_03", "lang": "ja", "fmt": "kana_pron", "category": "ja_mixed_foreign", "text": "パリのCaféでクロワッサンを食べた。", "expected": "ぱりのかふぇでくろわっさんおたべた."}
+{"id": "ja_ovr_01", "lang": "ja", "fmt": "kana_pron", "category": "ja_override", "text": "足立レイと重音テトが話す。", "overrides": [{"surface": "足立レイ", "reading": "あだちれい"}, {"surface": "重音テト", "reading": "かさねてと"}], "expected": "あだちれいとかさねてとがはなす."}
+{"id": "ja_ovr_cf_01", "lang": "ja", "fmt": "kana_pron", "category": "ja_override_counterfactual", "text": "今日は東京へ行く。", "overrides": [{"surface": "東京", "reading": "とんとん"}], "expected": "きょーわとんとんえいく."}
+{"id": "ja_acc_01", "lang": "ja", "fmt": "kana_accent", "category": "ja_accent", "text": "橋の端で箸を落とした。", "expected": "はし'の / はしで / は'しお / おと'した."}
+{"id": "en_std_01", "lang": "en", "fmt": "arpabet", "category": "en_standard", "text": "This is a test message in English.", "expected": "DH IH1 S / IH1 Z / AH0 / T EH1 S T / M EH1 S AH0 JH / IH0 N / IH1 NG G L IH0 SH ."}
+{"id": "en_ovr_01", "lang": "en", "fmt": "arpabet", "category": "en_override", "text": "PyTorch and Zundamon.", "overrides": [{"surface": "Zundamon", "reading": "Z AH0 N D AE1 M AH0 N"}], "expected": "P AY1 T AO2 R CH / AE0 N D / Z AH0 N D AE1 M AH0 N ."}
+{"id": "zh_std_01", "lang": "zh", "fmt": "pinyin", "category": "zh_standard", "text": "这是一条中文测试信息。", "expected": "zhe4 shi4 yi1 tiao2 zhong1 wen2 ce4 shi4 xin4 xi1 ."}
+{"id": "zh_poly_01", "lang": "zh", "fmt": "pinyin", "category": "zh_polyphone", "text": "银行行长去重庆旅行。", "expected": "yin2 hang2 hang2 zhang3 qu4 chong2 qing4 lv3 xing2 ."}
+{"id": "es_std_01", "lang": "es", "fmt": "ipa", "category": "es_standard", "text": "Este es un mensaje de prueba en español.", "expected": "ˈes.te ˈes un men.sˈa.xe de pɾwˈe.βa en es.pa.ɲˈol ."}
+{"id": "pt_std_01", "lang": "pt", "fmt": "ipa", "category": "pt_standard", "text": "Esta é uma mensagem de teste em português.", "expected": "ˈɛs.ta ˈɛ ˈu.ma mẽ.sˈa.ʒẽj dʒi tˈɛs.tʃi ẽj poɾ.tu.ɡˈes ."}
