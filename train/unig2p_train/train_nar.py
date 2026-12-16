@@ -18,7 +18,7 @@ import torch
 from torch.nn import functional as F
 
 from unig2p_train.codec import OverrideRule, UniG2PCodec
-from unig2p_train.nar_model import ctc_greedy_decode, export_nar_onnx, NarConfig, UniG2PNarModel
+from unig2p_train.nar_model import ctc_greedy_decode, export_nar_onnx, NarConfig, UniG2PNarModel, upcycle_nar_state_dict
 from unig2p_train.data_utils import factor, Packed, save_atomic
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -66,7 +66,7 @@ class MultiPackNarStream:
             ("data/v4/pack_context", 0.08),
             ("data/v4/pack_families", 0.02),
             ("data/v41/pack_repair", 0.02),
-            ("data/v41/pack_senses", 0.08),
+            ("data/v41/pack_senses", 0.10),
         ]
         ovr_buckets: dict[tuple[int, int], list[tuple[Packed, int]]] = {}
         en_word_sources: list[tuple[Packed, np.ndarray]] = []
@@ -123,8 +123,8 @@ class MultiPackNarStream:
             sl = (s[:, :, 0] != 0).sum(axis=1)
             tl = (t >= 4).sum(axis=1)
             ok = np.flatnonzero(((sl - 3) * upsample) >= (tl + 2))
-            self.sources.append(("en_modern_55k", "npz", (s[ok], t[ok]), 0.14))
-            log(f"  [stream] {'en_modern_55k':26s}: {len(ok):9,} rows (w=0.14)", flush=True)
+            self.sources.append(("en_modern_55k", "npz", (s[ok], t[ok]), 0.18))
+            log(f"  [stream] {'en_modern_55k':26s}: {len(ok):9,} rows (w=0.18)", flush=True)
 
         # 3. Clean Apache-2.0 Mainland Chinese g2pW ∩ pypinyin (107K full sentences)
         zh_npz = data_root / "data/v78/zh_g2pw_full_100k.npz"
@@ -136,8 +136,8 @@ class MultiPackNarStream:
             tl = (t >= 4).sum(axis=1)
             ok = np.flatnonzero(((sl - 3) * upsample) >= (tl + 2))
             zh_ctx_payload = (s[ok], t[ok])
-            self.sources.append(("zh_g2pw_107k", "npz", zh_ctx_payload, 0.15))
-            log(f"  [stream] {'zh_g2pw_107k':26s}: {len(ok):9,} rows (w=0.15)", flush=True)
+            self.sources.append(("zh_g2pw_107k", "npz", zh_ctx_payload, 0.18))
+            log(f"  [stream] {'zh_g2pw_107k':26s}: {len(ok):9,} rows (w=0.18)", flush=True)
 
         # 3b. Clean Apache-2.0 Google Mecari JA distillation (300K: kana, kana_pron, kana_accent)
         ja_mecari = data_root / "data/mecari_v2/ja_mecari_300k.npz"
@@ -150,15 +150,17 @@ class MultiPackNarStream:
             self.sources.append(("ja_mecari_300k", "npz", (s[ok], t[ok]), 0.16))
             log(f"  [stream] {'ja_mecari_300k':26s}: {len(ok):9,} rows (w=0.16)", flush=True)
 
-        # 3c. v0.2.0 targeted Pillar 1, Pillar 2 & Practicality NPZ packs
+        # 3c. v0.2.0 / v0.3.0 targeted Pillar 1, Pillar 2 & Practicality NPZ packs
         v020_specs = [
+            ("data/v030/new_langs_v030.npz", "v030_new_langs6", 0.12),
+            ("data/v030/es_punct_v030.npz", "v030_es_punct", 0.06),
             ("data/v020/new_langs_train.npz", "v020_new_langs", 0.08),
-            ("data/v020/zh_ipa_boost.npz", "v020_zh_ipa", 0.12),
+            ("data/v020/zh_ipa_boost.npz", "v020_zh_ipa", 0.14),
             ("data/v020/ko_boost.npz", "v020_ko_boost", 0.08),
             ("data/v020/en_lex_boost.npz", "v020_en_lex", 0.18),
             ("data/v020/zh_tone_boost.npz", "v020_zh_tone", 0.08),
             ("data/v020/pt_ovr_boost.npz", "v020_pt_ovr", 0.04),
-            ("data/v020/ja_homograph_norm.npz", "v020_ja_homo", 0.14),
+            ("data/v020/ja_homograph_norm.npz", "v020_ja_homo", 0.16),
             ("data/v020/en_practical.npz", "v020_en_prac", 0.06),
             ("data/v020/zh_practical.npz", "v020_zh_prac", 0.05),
             ("data/v020/ja_practical_norm.npz", "v020_ja_prac", 0.04),
@@ -618,9 +620,13 @@ def log_samples(model: UniG2PNarModel, codec: UniG2PCodec, device: str | torch.d
         ("de", "ipa", "guten tag", []),
         ("nl", "ipa", "goedemorgen", []),
         ("vi", "ipa", "xin chào", []),
+        ("fi", "ipa", "hyvää päivää", []),
+        ("yue", "ipa", "你好", []),
     ]
     with torch.no_grad():
         for lang, fmt, text, ovs in samples:
+            if lang not in codec.langs:
+                continue
             rules = [OverrideRule(s, r) for s, r in ovs]
             x = torch.tensor([codec.encode_input(text, lang, fmt, rules)], dtype=torch.int64, device=device)
             logits, _, routes = model(x, None)
@@ -644,6 +650,10 @@ def main():
     p.add_argument("--save-every", type=int, default=5000)
     p.add_argument("--resume", default="")
     p.add_argument("--warm-start", default="", help="Initialize model+ema from EMA weights of a prior checkpoint with fresh optimizer & step=0.")
+    p.add_argument("--upcycle-from", default="", help="Sparse-upcycle from a smaller MoE checkpoint (e.g. 16->32 experts + Self-Cond CTC).")
+    p.add_argument("--n-experts", type=int, default=16, help="Number of routed experts per MoE layer (16=64 total, 32=128 total).")
+    p.add_argument("--self-cond-ctc", action="store_true", help="Enable Layer-4 Self-Conditioned CTC + Intermediate CTC loss.")
+    p.add_argument("--inter-ctc-weight", type=float, default=0.3, help="Weight for intermediate CTC loss when --self-cond-ctc is enabled.")
     p.add_argument("--stage-cosine", action="store_true")
     p.add_argument("--seed", type=int, default=202602)
     p.add_argument("--amp", choices=("bf16", "fp16", "none"), default="bf16", help="Autocast precision mode (bf16/fp16/none=FP32).")
@@ -678,8 +688,9 @@ def main():
     codec = UniG2PCodec(spec)
     cfg = NarConfig(
         d_model=384, n_heads=6, n_layers=8,
-        n_experts=16, d_expert=768, d_shared=256,
+        n_experts=args.n_experts, d_expert=768, d_shared=256,
         upsample=6, d_refiner=256, n_refiner=2, dropout=0.08,
+        self_cond_ctc=args.self_cond_ctc,
     )
     raw_model = UniG2PNarModel(cfg).to(device)
     ema = copy.deepcopy(raw_model).eval().requires_grad_(False)
@@ -710,6 +721,17 @@ def main():
         ema.load_state_dict(src_sd)
         if rank == 0:
             print(f"Warm-started model+ema from {args.warm_start} (prior step={ck.get('step', '?')}) with fresh optimizer at step 0", flush=True)
+    elif args.upcycle_from and Path(args.upcycle_from).exists():
+        ck = torch.load(args.upcycle_from, map_location="cpu", weights_only=False)
+        src_sd = ck.get("ema", ck["model"])
+        copied, upcycled = upcycle_nar_state_dict(src_sd, raw_model, noise_std=1e-3, seed=args.seed)
+        ema.load_state_dict(raw_model.state_dict())
+        if rank == 0:
+            print(
+                f"Sparse-upcycled from {args.upcycle_from} (prior step={ck.get('step', '?')}) -> "
+                f"n_experts={cfg.n_experts} self_cond_ctc={cfg.self_cond_ctc} (copied={copied}, upcycled={upcycled})",
+                flush=True,
+            )
 
     params = list(model.parameters())
     ema_params = list(ema.parameters())
@@ -761,10 +783,19 @@ def main():
             pad_mask = src[:, :, 0] == 0
 
             with autocast_ctx():
-                logits, aux_loss, _ = model(src, pad_mask)
+                if cfg.self_cond_ctc:
+                    logits, aux_loss, _, inter_logits = model(src, pad_mask, return_inter=True)
+                else:
+                    logits, aux_loss, _ = model(src, pad_mask)
+                    inter_logits = None
                 log_probs = F.log_softmax(logits.float(), dim=-1).transpose(0, 1)
                 ctc = F.ctc_loss(log_probs, tgts, in_lens, tgt_lens, blank=0, zero_infinity=True)
-                loss = (ctc + args.aux_weight * aux_loss) / accum
+                if inter_logits is not None and args.inter_ctc_weight > 0:
+                    inter_lp = F.log_softmax(inter_logits.float(), dim=-1).transpose(0, 1)
+                    inter_ctc = F.ctc_loss(inter_lp, tgts, in_lens, tgt_lens, blank=0, zero_infinity=True)
+                    loss = (ctc + args.inter_ctc_weight * inter_ctc + args.aux_weight * aux_loss) / accum
+                else:
+                    loss = (ctc + args.aux_weight * aux_loss) / accum
 
             if scaler is not None:
                 scaler.scale(loss).backward()

@@ -135,6 +135,29 @@ class UniG2POnnx:
             raise FileNotFoundError(model_path)
         return cls(None, model_path, intra_op_threads=intra_op_threads)
 
+    @classmethod
+    def from_pretrained(
+        cls,
+        repo_id: str = "0yh/unig2p",
+        filename: str = "unig2p.int8.onnx",
+        revision: str | None = None,
+        intra_op_threads: int = 1,
+    ):
+        """Download a model from the Hugging Face Hub and open it with :meth:`from_file`."""
+        try:
+            from huggingface_hub import hf_hub_download
+        except ImportError as exc:
+            raise ImportError(
+                "UniG2POnnx.from_pretrained requires huggingface_hub. "
+                "Install it with: pip install huggingface_hub"
+            ) from exc
+        model_path = hf_hub_download(
+            repo_id=repo_id,
+            filename=filename,
+            revision=revision,
+        )
+        return cls.from_file(model_path, intra_op_threads=intra_op_threads)
+
     def __init__(
         self,
         spec_path: str | Path | None,
@@ -444,12 +467,10 @@ class UniG2POnnx:
         trail_quotes = set("\"'”’」』）)]】》〉〕")
 
         def choose_boundary(start: int, max_end: int) -> int:
-            # 1) newline
             for k in range(max_end, start, -1):
                 end = offsets[k]
                 if end > offsets[start] and text[end - 1] == "\n":
                     return k
-            # 2) sentence terminator (+ optional trailing whitespace/quotes)
             for k in range(max_end, start, -1):
                 j = offsets[k] - 1
                 while j >= offsets[start] and (
@@ -458,21 +479,18 @@ class UniG2POnnx:
                     j -= 1
                 if j >= offsets[start] and text[j] in sentence_end:
                     return k
-            # 3) clause punctuation (+ optional trailing whitespace)
             for k in range(max_end, start, -1):
                 j = offsets[k] - 1
                 while j >= offsets[start] and text[j].isspace():
                     j -= 1
                 if j >= offsets[start] and text[j] in clause_end:
                     return k
-            # 4) whitespace
             for k in range(max_end, start, -1):
                 end = offsets[k]
                 if (end > offsets[start] and text[end - 1].isspace()) or (
                     end < len(text) and text[end].isspace()
                 ):
                     return k
-            # 5) hard character boundary
             return max_end
 
         chunks: list[str] = []

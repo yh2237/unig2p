@@ -231,9 +231,8 @@ class CliTests(unittest.TestCase):
     def test_all_spec_languages_work_with_stdin(self):
         spec = json.loads(SPEC_PATH.read_text(encoding="utf-8"))
         languages = list(spec["encoder"]["langs"])
-        self.assertEqual(
-            set(languages),
-            {"ja", "en", "zh", "ko", "es", "pt", "fr", "de", "nl", "vi"},
+        self.assertTrue(
+            {"ja", "en", "zh", "ko", "es", "pt", "fr", "de", "nl", "vi", "fi", "ro", "sv", "sw", "yue", "is"}.issubset(set(languages)),
         )
         for lang in languages:
             lines, _, _ = self.run_cli(

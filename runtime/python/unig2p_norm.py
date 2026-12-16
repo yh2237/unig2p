@@ -48,11 +48,12 @@ _JA_DIGITS = ("ぜろ", "いち", "に", "さん", "よん", "ご", "ろく", "�
 _JA_PHONE_RE = re.compile(r"(?<![\d-])(0\d{1,3}-\d{2,4}-\d{3,4})(?![\d-])")
 _JA_POSTAL_RE = re.compile(r"〒?\s*(?<![\d-])(\d{3})-(\d{4})(?![\d-])")
 _JA_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]+")
-_JA_URL_RE = re.compile(r"https?://[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+")
+_JA_URL_RE = re.compile(r"https?://[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%|]+")
 _JA_PCT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*[%％](引き|引)?")
 _JA_DECIMAL_DOT_RE = re.compile(r"(?<=\d)\.(?=\d)")
 _JA_UNIT_RE = re.compile(
-    r"(?<=\d)\s*(ml|km|cm|mm|kg|GB|MB|Hz)(?![A-Za-z0-9])",
+    r"(?<![\d.,])((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)[ \t]*"
+    r"(ml|km|cm|mm|kg|GB|MB|KB|TB|kHz|MHz|GHz|Hz|mg|ms)(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
 _JA_UNIT_MAP = {
@@ -61,9 +62,16 @@ _JA_UNIT_MAP = {
     "cm": "センチメートル",
     "mm": "ミリメートル",
     "kg": "キログラム",
+    "mg": "ミリグラム",
     "gb": "ギガバイト",
     "mb": "メガバイト",
+    "kb": "キロバイト",
+    "tb": "テラバイト",
     "hz": "ヘルツ",
+    "khz": "キロヘルツ",
+    "mhz": "メガヘルツ",
+    "ghz": "ギガヘルツ",
+    "ms": "ミリセカンド",
 }
 
 _EN_NUM_PATTERN = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
@@ -304,10 +312,23 @@ def _ja_digit_reading(digits: str, zero: str = "ぜろ") -> str:
     return "".join(zero if ch == "0" else _JA_DIGITS[int(ch)] for ch in digits)
 
 
+def _ja_spell_symbols(text: str) -> str:
+    for src, dst in (
+        (".", "ドット"),
+        ("_", "アンダーバー"),
+        ("-", "ハイフン"),
+        ("+", "プラス"),
+        ("%", "パーセント"),
+        ("@", "アット"),
+    ):
+        text = text.replace(src, dst)
+    return text
+
+
 def _ja_email_repl(match: re.Match[str]) -> str:
     email = match.group(0)
     local, _, domain = email.partition("@")
-    return local.replace(".", "ドット") + "アット" + domain.replace(".", "ドット")
+    return _ja_spell_symbols(local) + "アット" + _ja_spell_symbols(domain)
 
 
 def _ja_url_repl(match: re.Match[str]) -> str:
@@ -318,8 +339,8 @@ def _ja_url_repl(match: re.Match[str]) -> str:
         prefix, rest = "エイチティーティーピー", url[len("http://"):]
     else:
         prefix, rest = "", url
-    rest = rest.replace(".", "ドット")
     for src, dst in (
+        (".", "ドット"),
         ("/", "スラッシュ"),
         (":", "コロン"),
         ("?", "クエスチョン"),
@@ -328,6 +349,15 @@ def _ja_url_repl(match: re.Match[str]) -> str:
         ("_", "アンダーバー"),
         ("-", "ハイフン"),
         ("%", "パーセント"),
+        ("#", "シャープ"),
+        ("~", "チルダ"),
+        ("@", "アット"),
+        ("$", "ドル"),
+        ("+", "プラス"),
+        ("*", "アスタリスク"),
+        ("!", "エクスクラメーション"),
+        (",", "カンマ"),
+        (";", "セミコロン"),
     ):
         rest = rest.replace(src, dst)
     return prefix + (" " + rest if rest else "")
@@ -353,16 +383,37 @@ def _ja_pct_repl(match: re.Match[str]) -> str:
 
 def _normalize_ja(seg: str) -> str:
     seg = seg.translate(_FULLWIDTH_TRANS)
-    seg = _JA_EMAIL_RE.sub(_ja_email_repl, seg)
-    seg = _JA_URL_RE.sub(_ja_url_repl, seg)
+
+    protected: list[str] = []
+
+    def protect(value: str) -> str:
+        token = f"\x00{len(protected)}\x00"
+        protected.append(value)
+        return token
+
+    seg = _JA_EMAIL_RE.sub(lambda m: protect(_ja_email_repl(m)), seg)
+    seg = _JA_URL_RE.sub(lambda m: protect(_ja_url_repl(m)), seg)
     seg = _JA_PHONE_RE.sub(_ja_phone_repl, seg)
     seg = _JA_POSTAL_RE.sub(_ja_postal_repl, seg)
     seg = _JA_PCT_RE.sub(_ja_pct_repl, seg)
+
+    def unit_repl(match: re.Match[str]) -> str:
+        number = match.group(1).replace(".", "てん")
+        unit = _JA_UNIT_MAP[match.group(2).lower()]
+        # Keep a phrase boundary before an expanded numeric unit so adjacent
+        # Japanese text does not fuse the preceding numeral with the unit.
+        prefix = (
+            " "
+            if match.start() > 0 and not seg[match.start() - 1].isspace()
+            else ""
+        )
+        return prefix + number + unit
+
+    seg = _JA_UNIT_RE.sub(unit_repl, seg)
     seg = _JA_DECIMAL_DOT_RE.sub("てん", seg)
-    seg = _JA_UNIT_RE.sub(
-        lambda m: _JA_UNIT_MAP[m.group(1).lower()],
-        seg,
-    )
+
+    for idx, value in enumerate(protected):
+        seg = seg.replace(f"\x00{idx}\x00", value)
     return seg
 
 

@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "unig2p"
-version = "0.2.0"
-description = "Tokenizer-free, dictionary-free multilingual G2P model in a single INT8 ONNX file"
+version = "0.3.0"
+description = "Tokenizer-free, dictionary-free 16-language G2P model in a single INT8 ONNX file"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
@@ -13,6 +13,9 @@ dependencies = [
     "numpy>=1.24",
     "onnxruntime>=1.17",
 ]
+
+[project.optional-dependencies]
+hub = ["huggingface-hub>=0.20"]
 
 [project.scripts]
 unig2p = "unig2p_cli:main"

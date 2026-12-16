@@ -29,6 +29,8 @@ class NarConfig:
     n_refiner: int = 2
     dropout: float = 0.08
     moe_every: int = 2  # Place Sparse MoE on odd layers (layers 1, 3, 5 -> 3 MoE layers * 8 experts = 24 experts!)
+    self_cond_ctc: bool = False  # Intermediate CTC + probability feedback into upper encoder layers
+    self_cond_layer: int = 3  # 0-based encoder layer index after which self-conditioning is applied
 
 
 class ByteCharEmbedding(nn.Module):
@@ -226,25 +228,131 @@ class UniG2PNarModel(nn.Module):
         # Token 0 = CTC blank (which matches <pad>=0 in codec; valid target tokens are 4..dec_vocab-1)
         self.ctc_head = nn.Linear(self.cfg.d_refiner, self.cfg.dec_vocab)
 
-    def forward(self, src_bytes: torch.Tensor, pad_mask: torch.Tensor | None = None):
+        if self.cfg.self_cond_ctc:
+            self.inter_norm = nn.LayerNorm(self.cfg.d_model)
+            self.inter_upsample = nn.Linear(self.cfg.d_model, self.cfg.upsample * self.cfg.d_refiner)
+            self.inter_head = nn.Linear(self.cfg.d_refiner, self.cfg.dec_vocab)
+            self.cond_proj = nn.Linear(self.cfg.dec_vocab, self.cfg.d_model)
+            nn.init.zeros_(self.cond_proj.weight)
+            nn.init.zeros_(self.cond_proj.bias)
+
+    def forward(self, src_bytes: torch.Tensor, pad_mask: torch.Tensor | None = None, return_inter: bool = False):
         B, L, _ = src_bytes.shape
         x = self.emb(src_bytes, pad_mask)
         aux_total = x.new_zeros(())
         routes = []
-        for blk in self.layers:
+        inter_logits = None
+        for idx, blk in enumerate(self.layers):
             x, aux, top_idx = blk(x, pad_mask)
             aux_total = aux_total + aux
             if top_idx is not None:
                 routes.append(top_idx)
+            if self.cfg.self_cond_ctc and idx == self.cfg.self_cond_layer:
+                x_mid = self.inter_norm(x[:, 3:, :])
+                Lb_mid = x_mid.shape[1]
+                u_mid = F.silu(self.inter_upsample(x_mid)).reshape(B, Lb_mid * self.cfg.upsample, self.cfg.d_refiner)
+                inter_logits = self.inter_head(u_mid)
+                probs = F.softmax(inter_logits, dim=-1).reshape(B, Lb_mid, self.cfg.upsample, self.cfg.dec_vocab).mean(dim=2)
+                cond = self.cond_proj(probs)
+                if pad_mask is not None:
+                    cond = cond.masked_fill(pad_mask[:, 3:].unsqueeze(-1), 0.0)
+                zero_hdr = torch.zeros_like(x[:, :3, :])
+                x = x + torch.cat([zero_hdr, cond], dim=1)
         x = self.enc_norm(x)
-        # Drop 3 header control tokens (<bos>, <lang>, <fmt>) before 4x monotonic expansion
+        # Drop 3 header control tokens (<bos>, <lang>, <fmt>) before upsampled monotonic expansion
         x_body = x[:, 3:, :]
         Lb = x_body.shape[1]
         u = F.silu(self.upsample_proj(x_body)).reshape(B, Lb * self.cfg.upsample, self.cfg.d_refiner)
         for ref in self.refiners:
             u = ref(u)
-        logits = self.ctc_head(self.out_norm(u))  # [B, 4*(L-3), dec_vocab]
+        logits = self.ctc_head(self.out_norm(u))  # [B, upsample*(L-3), dec_vocab]
+        if return_inter:
+            return logits, aux_total, routes, inter_logits
         return logits, aux_total, routes
+
+
+def upcycle_nar_state_dict(
+    src_sd: dict[str, torch.Tensor],
+    dst_model: UniG2PNarModel,
+    noise_std: float = 1e-3,
+    seed: int = 42,
+) -> tuple[int, int]:
+    """Sparse-upcycle a smaller MoE UniG2PNarModel checkpoint (e.g. 16 -> 32 experts + Self-Cond CTC)."""
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    dst_sd = dst_model.state_dict()
+    new_sd: dict[str, torch.Tensor] = {}
+    copied = 0
+    upcycled = 0
+
+    for k, dst_t in dst_sd.items():
+        if k in src_sd and src_sd[k].shape == dst_t.shape and ".ffn.e_fc2." not in k:
+            new_sd[k] = src_sd[k].to(dtype=dst_t.dtype, device=dst_t.device).clone()
+            copied += 1
+            continue
+
+        # 1. Upcycle MoE router weights [src_E, D] -> [dst_E, D]
+        if k.endswith(".ffn.router.weight") and k in src_sd:
+            src_w = src_sd[k].to(dtype=dst_t.dtype, device=dst_t.device)
+            src_e, dst_e = src_w.shape[0], dst_t.shape[0]
+            if dst_e > src_e and dst_e % src_e == 0:
+                reps = dst_e // src_e
+                w = src_w.repeat(reps, 1)
+                if noise_std > 0:
+                    noise = torch.randn(w.shape, generator=gen, dtype=torch.float32).to(dtype=w.dtype, device=w.device) * noise_std
+                    noise[:src_e] = 0.0
+                    w = w + noise
+                new_sd[k] = w
+                upcycled += 1
+                continue
+
+        # 2. Upcycle MoE expert weights e_fc1.{e}.* / e_fc2.{e}.* from e % src_e
+        if ".ffn.e_fc" in k:
+            parts = k.split(".")
+            # e.g. layers.1.ffn.e_fc1.18.weight
+            try:
+                fc_idx = next(i for i, p in enumerate(parts) if p in ("e_fc1", "e_fc2"))
+                fc_name = parts[fc_idx]
+                e_idx = int(parts[fc_idx + 1])
+                router_key = ".".join(parts[:fc_idx]) + ".router.weight"
+                if router_key in src_sd:
+                    src_e = src_sd[router_key].shape[0]
+                    dst_e = dst_sd[router_key].shape[0]
+                    reps = dst_e // src_e if (dst_e > src_e and dst_e % src_e == 0) else 1
+                    src_parts = list(parts)
+                    src_parts[fc_idx + 1] = str(e_idx % src_e)
+                    src_k = ".".join(src_parts)
+                    if src_k in src_sd and src_sd[src_k].shape == dst_t.shape:
+                        w = src_sd[src_k].to(dtype=dst_t.dtype, device=dst_t.device).clone()
+                        # Compensate for softmax denominator scaling by `reps` when router rows are duplicated
+                        if fc_name == "e_fc2" and reps > 1:
+                            w = w * float(reps)
+                        if e_idx >= src_e and noise_std > 0 and k.endswith(".weight"):
+                            noise = torch.randn(w.shape, generator=gen, dtype=torch.float32).to(dtype=w.dtype, device=w.device) * noise_std
+                            w = w + noise
+                        new_sd[k] = w
+                        upcycled += 1
+                        continue
+            except (StopIteration, ValueError):
+                pass
+
+        # 3. Warm-init intermediate CTC head from final upsample_proj / ctc_head / enc_norm
+        inter_map = {
+            "inter_norm.weight": "enc_norm.weight",
+            "inter_norm.bias": "enc_norm.bias",
+            "inter_upsample.weight": "upsample_proj.weight",
+            "inter_upsample.bias": "upsample_proj.bias",
+            "inter_head.weight": "ctc_head.weight",
+            "inter_head.bias": "ctc_head.bias",
+        }
+        if k in inter_map and inter_map[k] in src_sd and src_sd[inter_map[k]].shape == dst_t.shape:
+            new_sd[k] = src_sd[inter_map[k]].to(dtype=dst_t.dtype, device=dst_t.device).clone()
+            upcycled += 1
+            continue
+
+        new_sd[k] = dst_t.clone()
+
+    dst_model.load_state_dict(new_sd, strict=True)
+    return copied, upcycled
 
 
 class NarOnnxExportWrapper(nn.Module):
