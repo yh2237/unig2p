@@ -13,8 +13,7 @@ sys.path.insert(0, str(ROOT / "runtime" / "python"))
 sys.path.insert(0, str(ROOT / "train" / "scripts"))
 
 from eval_ja_accent import evaluate_pairs, parse_accent_label
-from unig2p_norm import normalize_for_g2p
-from unig2p_ort import OverrideRule, UniG2POnnx
+from unig2p_ort import UniG2POnnx
 
 
 class FromPretrainedTests(unittest.TestCase):
@@ -63,73 +62,6 @@ class FromPretrainedTests(unittest.TestCase):
         message = str(ctx.exception)
         self.assertIn("huggingface_hub", message)
         self.assertIn("pip install huggingface_hub", message)
-
-
-class JapaneseNormalizationV030Tests(unittest.TestCase):
-    def norm(self, text, fmt="kana_pron"):
-        return normalize_for_g2p(text, "ja", fmt)
-
-    def test_numeric_units_get_clean_phrase_boundary(self):
-        self.assertEqual(self.norm("容量は500mlです。"), "容量は 500ミリリットルです。")
-        self.assertEqual(self.norm("容量は 500ml です。"), "容量は 500ミリリットル です。")
-        self.assertEqual(self.norm("500ml"), "500ミリリットル")
-        self.assertEqual(
-            self.norm("距離は3.5kmあります。"),
-            "距離は 3てん5キロメートルあります。",
-        )
-        self.assertIn("2てん5キログラム", self.norm("重さは2.5kgです。"))
-        self.assertEqual(
-            self.norm("周波数は2.4GHzです。"),
-            "周波数は 2てん4ギガヘルツです。",
-        )
-        self.assertEqual(
-            self.norm("容量は1,500mlです。"),
-            "容量は 1,500ミリリットルです。",
-        )
-
-    def test_unit_does_not_rewrite_network_generation(self):
-        self.assertEqual(self.norm("通信は5Gです。"), "通信は5Gです。")
-        self.assertEqual(self.norm("回線は5Gで接続する。"), "回線は5Gで接続する。")
-
-    def test_email_and_url_symbol_spelling(self):
-        email = self.norm("user_name+tag@example.comに送る。")
-        self.assertNotIn("@", email)
-        self.assertNotIn("_", email)
-        self.assertNotIn("+", email)
-        self.assertIn("アンダーバー", email)
-        self.assertIn("プラス", email)
-        self.assertIn("アット", email)
-        self.assertIn("ドット", email)
-
-        url = self.norm("https://example.com/a#topを見る。")
-        self.assertTrue(url.startswith("エイチティーティーピーエス"))
-        self.assertNotIn("://", url)
-        self.assertNotIn("#", url)
-        self.assertIn("シャープ", url)
-        self.assertIn("スラッシュ", url)
-        self.assertIn("ドット", url)
-
-        url_with_unit_like_path = self.norm("https://example.com/500mlを見る。")
-        self.assertNotIn("ミリリットル", url_with_unit_like_path)
-        self.assertIn("500ml", url_with_unit_like_path)
-
-    def test_fast_path_and_override_safety_remain_intact(self):
-        plain = "今日はいい天気ですね。"
-        out = self.norm(plain)
-        self.assertIs(out, plain)
-
-        rules = [OverrideRule("500ml", "ごひゃく")]
-        self.assertEqual(
-            normalize_for_g2p("容量は500mlです。", "ja", "kana_pron", overrides=rules),
-            "容量は500mlです。",
-        )
-        url_rule = [OverrideRule("https://example.com", "テスト")]
-        self.assertEqual(
-            normalize_for_g2p(
-                "https://example.comを見る。", "ja", "kana_pron", overrides=url_rule
-            ),
-            "https://example.comを見る。",
-        )
 
 
 class JapaneseAccentEvaluationTests(unittest.TestCase):

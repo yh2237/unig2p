@@ -4,7 +4,7 @@ import argparse
 from pathlib import Path
 import sys
 
-from unig2p_ort import OverrideRule, UniG2POnnx
+from unig2p_ort import OverrideRule, UniG2POnnx, load_overrides
 
 
 def parse_rule(value):
@@ -20,6 +20,15 @@ def main():
     parser.add_argument("--lang", required=True, help="Target language, e.g. ja or en")
     parser.add_argument("--fmt", required=True, help="Output format, e.g. kana_pron or ipa")
     parser.add_argument("--override", action="append", default=[], type=parse_rule, metavar="SURFACE=READING")
+    parser.add_argument(
+        "--dict",
+        dest="dicts",
+        action="append",
+        default=[],
+        type=Path,
+        metavar="PATH",
+        help="Override dictionary file (.json, .tsv, or .txt); repeatable",
+    )
     parser.add_argument("--stdin", action="store_true", help="Read one utterance per line from stdin")
     parser.add_argument("text", nargs="?", help="Omit to read one utterance per line from stdin")
     args = parser.parse_args()
@@ -32,6 +41,13 @@ def main():
                 reconfigure(encoding="utf-8")
             except (OSError, ValueError):
                 pass
+    overrides = []
+    for path in args.dicts:
+        try:
+            overrides.extend(load_overrides(path))
+        except (OSError, ValueError) as exc:
+            parser.error(f"Failed to load override dictionary {path}: {exc}")
+    overrides.extend(args.override)
     try:
         engine = UniG2POnnx.from_file(args.model)
         if args.lang not in engine.langs or args.fmt not in engine.formats:
@@ -41,7 +57,7 @@ def main():
         for i, line in enumerate(lines, start=1):
             text = line.rstrip("\r\n")
             try:
-                result = engine.predict(text, args.lang, args.fmt, args.override) if text else ""
+                result = engine.predict(text, args.lang, args.fmt, overrides) if text else ""
             except ValueError as exc:
                 parser.error(f"Line {i}: {exc}")
             print(result, flush=True)

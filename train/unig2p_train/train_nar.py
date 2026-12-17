@@ -123,8 +123,8 @@ class MultiPackNarStream:
             sl = (s[:, :, 0] != 0).sum(axis=1)
             tl = (t >= 4).sum(axis=1)
             ok = np.flatnonzero(((sl - 3) * upsample) >= (tl + 2))
-            self.sources.append(("en_modern_55k", "npz", (s[ok], t[ok]), 0.18))
-            log(f"  [stream] {'en_modern_55k':26s}: {len(ok):9,} rows (w=0.18)", flush=True)
+            self.sources.append(("en_modern_55k", "npz", (s[ok], t[ok]), 0.30))
+            log(f"  [stream] {'en_modern_55k':26s}: {len(ok):9,} rows (w=0.30)", flush=True)
 
         # 3. Clean Apache-2.0 Mainland Chinese g2pW ∩ pypinyin (107K full sentences)
         zh_npz = data_root / "data/v78/zh_g2pw_full_100k.npz"
@@ -136,8 +136,8 @@ class MultiPackNarStream:
             tl = (t >= 4).sum(axis=1)
             ok = np.flatnonzero(((sl - 3) * upsample) >= (tl + 2))
             zh_ctx_payload = (s[ok], t[ok])
-            self.sources.append(("zh_g2pw_107k", "npz", zh_ctx_payload, 0.18))
-            log(f"  [stream] {'zh_g2pw_107k':26s}: {len(ok):9,} rows (w=0.18)", flush=True)
+            self.sources.append(("zh_g2pw_107k", "npz", zh_ctx_payload, 0.32))
+            log(f"  [stream] {'zh_g2pw_107k':26s}: {len(ok):9,} rows (w=0.32)", flush=True)
 
         # 3b. Clean Apache-2.0 Google Mecari JA distillation (300K: kana, kana_pron, kana_accent)
         ja_mecari = data_root / "data/mecari_v2/ja_mecari_300k.npz"
@@ -147,21 +147,28 @@ class MultiPackNarStream:
             sl = (s[:, :, 0] != 0).sum(axis=1)
             tl = (t >= 4).sum(axis=1)
             ok = np.flatnonzero(((sl - 3) * upsample) >= (tl + 2))
-            self.sources.append(("ja_mecari_300k", "npz", (s[ok], t[ok]), 0.16))
-            log(f"  [stream] {'ja_mecari_300k':26s}: {len(ok):9,} rows (w=0.16)", flush=True)
+            self.sources.append(("ja_mecari_300k", "npz", (s[ok], t[ok]), 0.32))
+            log(f"  [stream] {'ja_mecari_300k':26s}: {len(ok):9,} rows (w=0.32)", flush=True)
 
-        # 3c. v0.2.0 / v0.3.0 targeted Pillar 1, Pillar 2 & Practicality NPZ packs
+        # 3c. v0.2.0 / v0.3.0 / v0.4.0 targeted Pillar 1, Pillar 2 & Practicality NPZ packs
         v020_specs = [
-            ("data/v030/new_langs_v030.npz", "v030_new_langs6", 0.12),
-            ("data/v030/es_punct_v030.npz", "v030_es_punct", 0.06),
+            ("data/v040/s6_end2end_tn.npz", "v040_s6_e2e_tn", 0.30),
+            ("data/v040/s5_all_fixes.npz", "v040_s5_fixes", 0.24),
+            ("data/v040/en_s4_oov_homo.npz", "v040_s4_en_oov", 0.20),
+            ("data/v040/ja_s4_heteronym_accent.npz", "v040_s4_ja_het_acc", 0.22),
+            ("data/v040/en_v040_boost.npz", "v040_en_boost", 0.14),
+            ("data/v040/ja_v040_boost.npz", "v040_ja_boost", 0.18),
+            ("data/v040/zh_yue_v040_boost.npz", "v040_zh_yue", 0.14),
+            ("data/v030/new_langs_v030.npz", "v030_new_langs6", 0.10),
+            ("data/v030/es_punct_v030.npz", "v030_es_punct", 0.05),
             ("data/v020/new_langs_train.npz", "v020_new_langs", 0.08),
-            ("data/v020/zh_ipa_boost.npz", "v020_zh_ipa", 0.14),
+            ("data/v020/zh_ipa_boost.npz", "v020_zh_ipa", 0.04),
             ("data/v020/ko_boost.npz", "v020_ko_boost", 0.08),
-            ("data/v020/en_lex_boost.npz", "v020_en_lex", 0.18),
+            ("data/v020/en_lex_boost.npz", "v020_en_lex", 0.08),
             ("data/v020/zh_tone_boost.npz", "v020_zh_tone", 0.08),
             ("data/v020/pt_ovr_boost.npz", "v020_pt_ovr", 0.04),
-            ("data/v020/ja_homograph_norm.npz", "v020_ja_homo", 0.16),
-            ("data/v020/en_practical.npz", "v020_en_prac", 0.06),
+            ("data/v020/ja_homograph_norm.npz", "v020_ja_homo", 0.22),
+            ("data/v020/en_practical.npz", "v020_en_prac", 0.08),
             ("data/v020/zh_practical.npz", "v020_zh_prac", 0.05),
             ("data/v020/ja_practical_norm.npz", "v020_ja_prac", 0.04),
             ("data/v020/es_stress_boost.npz", "v020_es_stress", 0.03),
@@ -652,7 +659,9 @@ def main():
     p.add_argument("--warm-start", default="", help="Initialize model+ema from EMA weights of a prior checkpoint with fresh optimizer & step=0.")
     p.add_argument("--upcycle-from", default="", help="Sparse-upcycle from a smaller MoE checkpoint (e.g. 16->32 experts + Self-Cond CTC).")
     p.add_argument("--n-experts", type=int, default=16, help="Number of routed experts per MoE layer (16=64 total, 32=128 total).")
+    p.add_argument("--n-refiner", type=int, default=2, help="Number of Refiner blocks after upsampling.")
     p.add_argument("--self-cond-ctc", action="store_true", help="Enable Layer-4 Self-Conditioned CTC + Intermediate CTC loss.")
+    p.add_argument("--self-cond-layer2", type=int, default=-1, help="Optional 2nd self-conditioning encoder layer index (e.g. 5 for Layer 6).")
     p.add_argument("--inter-ctc-weight", type=float, default=0.3, help="Weight for intermediate CTC loss when --self-cond-ctc is enabled.")
     p.add_argument("--stage-cosine", action="store_true")
     p.add_argument("--seed", type=int, default=202602)
@@ -689,8 +698,9 @@ def main():
     cfg = NarConfig(
         d_model=384, n_heads=6, n_layers=8,
         n_experts=args.n_experts, d_expert=768, d_shared=256,
-        upsample=6, d_refiner=256, n_refiner=2, dropout=0.08,
+        upsample=6, d_refiner=256, n_refiner=args.n_refiner, dropout=0.08,
         self_cond_ctc=args.self_cond_ctc,
+        self_cond_layer2=args.self_cond_layer2,
     )
     raw_model = UniG2PNarModel(cfg).to(device)
     ema = copy.deepcopy(raw_model).eval().requires_grad_(False)
@@ -791,8 +801,11 @@ def main():
                 log_probs = F.log_softmax(logits.float(), dim=-1).transpose(0, 1)
                 ctc = F.ctc_loss(log_probs, tgts, in_lens, tgt_lens, blank=0, zero_infinity=True)
                 if inter_logits is not None and args.inter_ctc_weight > 0:
-                    inter_lp = F.log_softmax(inter_logits.float(), dim=-1).transpose(0, 1)
-                    inter_ctc = F.ctc_loss(inter_lp, tgts, in_lens, tgt_lens, blank=0, zero_infinity=True)
+                    inter_list = inter_logits if isinstance(inter_logits, list) else [inter_logits]
+                    inter_ctc = sum(
+                        F.ctc_loss(F.log_softmax(il.float(), dim=-1).transpose(0, 1), tgts, in_lens, tgt_lens, blank=0, zero_infinity=True)
+                        for il in inter_list
+                    ) / len(inter_list)
                     loss = (ctc + args.inter_ctc_weight * inter_ctc + args.aux_weight * aux_loss) / accum
                 else:
                     loss = (ctc + args.aux_weight * aux_loss) / accum

@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 
+import numpy as np
 import torch
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -76,6 +77,43 @@ class TestNarModel(unittest.TestCase):
             g = UniG2POnnx.from_file(fp32_onnx)
             pt_str = codec.decode_target(ctc_greedy_decode(logits_b[0].argmax(-1).tolist(), blank_id=0))
             self.assertEqual(g.predict("今日は図書館に行く。", "ja", "kana_pron"), pt_str)
+
+    def test_v040_two_stage_self_cond_3l_refiner_and_batched_onnx(self):
+        spec = json.loads((ROOT / "spec/spec.json").read_text("utf-8"))
+        codec = UniG2PCodec(spec)
+        v030_cfg = NarConfig(d_model=64, n_heads=4, n_layers=6, n_experts=4, d_expert=64, d_shared=32, upsample=4, d_refiner=48, n_refiner=2, self_cond_ctc=True, self_cond_layer=1)
+        v040_cfg = NarConfig(d_model=64, n_heads=4, n_layers=6, n_experts=4, d_expert=64, d_shared=32, upsample=4, d_refiner=48, n_refiner=3, self_cond_ctc=True, self_cond_layer=1, self_cond_layer2=3)
+        m_v030 = UniG2PNarModel(v030_cfg).eval()
+        m_v040 = UniG2PNarModel(v040_cfg).eval()
+
+        copied, upcycled = upcycle_nar_state_dict(m_v030.state_dict(), m_v040, noise_std=0.0, seed=42)
+        self.assertGreater(copied, 0)
+        self.assertGreater(upcycled, 0)
+
+        ids1 = codec.encode_input("今日は図書館に行く。", "ja", "kana_pron")
+        ids2 = codec.encode_input("hello", "en", "ipa")
+        x1 = torch.tensor([ids1], dtype=torch.int64)
+        with torch.no_grad():
+            l_v030, _, _ = m_v030(x1, None)
+            l_v040, _, _, inters = m_v040(x1, None, return_inter=True)
+        self.assertIsInstance(inters, list)
+        self.assertEqual(len(inters), 2)
+        self.assertLess((l_v030 - l_v040).abs().max().item(), 1e-4)
+
+        with tempfile.TemporaryDirectory() as td:
+            fp32_onnx = export_nar_onnx(m_v040, spec, Path(td) / "nar_v040.onnx", quantize_int8=False)
+            g = UniG2POnnx.from_file(fp32_onnx)
+            self.assertTrue(g.meta.get("batched_nar"))
+            # Verify batched [2, max_L, 4] matches single-item [1, L_i, 4] exactly
+            max_l = max(len(ids1), len(ids2))
+            batch = np.zeros((2, max_l, 4), dtype=np.int64)
+            batch[0, : len(ids1)] = ids1
+            batch[1, : len(ids2)] = ids2
+            b_out = g.single.run(["ctc_ids"], {"src_bytes": batch})[0]
+            s1_out = g.single.run(["ctc_ids"], {"src_bytes": np.asarray([ids1], dtype=np.int64)})[0][0]
+            s2_out = g.single.run(["ctc_ids"], {"src_bytes": np.asarray([ids2], dtype=np.int64)})[0][0]
+            self.assertEqual(b_out[0, : len(s1_out)].tolist(), s1_out.tolist())
+            self.assertEqual(b_out[1, : len(s2_out)].tolist(), s2_out.tolist())
 
 
 if __name__ == "__main__":

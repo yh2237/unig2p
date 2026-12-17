@@ -133,7 +133,7 @@ class ChunkingTests(unittest.TestCase):
         text = (base * (400 // len(base) + 1))[:400]
         self.assertEqual(len(text), 400)
         out = engine.predict(text, "zh", "pinyin")
-        self.assertEqual(out, engine._norm(text))
+        self.assertEqual(out, engine._norm(text).rstrip("\n"))
         self.assertGreater(len(engine.calls), 1)
         self.assert_chunks_valid(engine)
 
@@ -188,8 +188,8 @@ class BatchAndEdgeTests(unittest.TestCase):
         engine = StubEngine()
         texts = ["", "alpha", "", "beta gamma", "   ", "delta"]
         out = engine.predict_batch(texts, "en", "ipa")
-        self.assertEqual(out, ["", "alpha", "", "beta gamma", "   ", "delta"])
-        self.assertEqual([call[0] for call in engine.calls], ["alpha", "beta gamma", "   ", "delta"])
+        self.assertEqual(out, ["", "alpha", "", "beta gamma", "", "delta"])
+        self.assertEqual([call[0] for call in engine.calls], ["alpha", "beta gamma", "delta"])
 
     def test_predict_batch_with_overrides(self):
         engine = StubEngine()
@@ -201,9 +201,9 @@ class BatchAndEdgeTests(unittest.TestCase):
         engine = StubEngine()
         self.assertEqual(engine.predict("", "en", "ipa"), "")
         self.assertEqual(engine.calls, [])
-        self.assertEqual(engine.predict(" \t\n ", "en", "ipa"), " \t\n ")
+        self.assertEqual(engine.predict(" \t\n ", "en", "ipa"), "")
         long_spaces = " " * 250
-        self.assertEqual(engine.predict(long_spaces, "en", "ipa"), long_spaces)
+        self.assertEqual(engine.predict(long_spaces, "en", "ipa"), "")
 
     def test_single_ultra_long_word_hard_split(self):
         engine = StubEngine()

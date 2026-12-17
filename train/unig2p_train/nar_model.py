@@ -31,6 +31,7 @@ class NarConfig:
     moe_every: int = 2  # Place Sparse MoE on odd layers (layers 1, 3, 5 -> 3 MoE layers * 8 experts = 24 experts!)
     self_cond_ctc: bool = False  # Intermediate CTC + probability feedback into upper encoder layers
     self_cond_layer: int = 3  # 0-based encoder layer index after which self-conditioning is applied
+    self_cond_layer2: int = -1  # Optional 2nd self-conditioning layer (e.g. 5 for Layer 6); -1 disables
 
 
 class ByteCharEmbedding(nn.Module):
@@ -176,7 +177,11 @@ class NarEncoderBlock(nn.Module):
         x = x + self.drop1(self.proj(out))
 
         yc = self.norm_c(x)
+        if pad_mask is not None:
+            yc = yc.masked_fill(pad_mask.unsqueeze(-1), 0.0)
         c = self.dw(yc.transpose(1, 2)).transpose(1, 2)
+        if pad_mask is not None:
+            c = c.masked_fill(pad_mask.unsqueeze(-1), 0.0)
         x = x + self.drop_c(self.pw(F.silu(c)))
 
         yf = self.norm2(x)
@@ -201,12 +206,18 @@ class RefinerBlock(nn.Module):
         self.fc2 = nn.Linear(dim * 2, dim)
         self.drop = nn.Dropout(dropout)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, up_pad_mask: torch.Tensor | None = None) -> torch.Tensor:
         y = self.norm1(x)
+        if up_pad_mask is not None:
+            y = y.masked_fill(up_pad_mask, 0.0)
         c = self.dw(y.transpose(1, 2)).transpose(1, 2)
+        if up_pad_mask is not None:
+            c = c.masked_fill(up_pad_mask, 0.0)
         x = x + self.drop(self.pw(F.silu(c)))
         yf = self.norm2(x)
         x = x + self.drop(self.fc2(self.drop(F.silu(self.fc1(yf)))))
+        if up_pad_mask is not None:
+            x = x.masked_fill(up_pad_mask, 0.0)
         return x
 
 
@@ -235,39 +246,78 @@ class UniG2PNarModel(nn.Module):
             self.cond_proj = nn.Linear(self.cfg.dec_vocab, self.cfg.d_model)
             nn.init.zeros_(self.cond_proj.weight)
             nn.init.zeros_(self.cond_proj.bias)
+            if self.cfg.self_cond_layer2 >= 0:
+                self.inter_norm_2 = nn.LayerNorm(self.cfg.d_model)
+                self.inter_upsample_2 = nn.Linear(self.cfg.d_model, self.cfg.upsample * self.cfg.d_refiner)
+                self.inter_head_2 = nn.Linear(self.cfg.d_refiner, self.cfg.dec_vocab)
+                self.cond_proj_2 = nn.Linear(self.cfg.dec_vocab, self.cfg.d_model)
+                nn.init.zeros_(self.cond_proj_2.weight)
+                nn.init.zeros_(self.cond_proj_2.bias)
+
+    def _apply_self_cond(
+        self,
+        x: torch.Tensor,
+        pad_mask: torch.Tensor | None,
+        inter_norm: nn.LayerNorm,
+        inter_upsample: nn.Linear,
+        inter_head: nn.Linear,
+        cond_proj: nn.Linear,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        B = x.shape[0]
+        x_mid = inter_norm(x[:, 3:, :])
+        Lb_mid = x_mid.shape[1]
+        u_mid = F.silu(inter_upsample(x_mid)).reshape(B, Lb_mid * self.cfg.upsample, self.cfg.d_refiner)
+        inter_logits = inter_head(u_mid)
+        probs = F.softmax(inter_logits, dim=-1).reshape(B, Lb_mid, self.cfg.upsample, self.cfg.dec_vocab).mean(dim=2)
+        cond = cond_proj(probs)
+        if pad_mask is not None:
+            cond = cond.masked_fill(pad_mask[:, 3:].unsqueeze(-1), 0.0)
+        zero_hdr = torch.zeros_like(x[:, :3, :])
+        return x + torch.cat([zero_hdr, cond], dim=1), inter_logits
 
     def forward(self, src_bytes: torch.Tensor, pad_mask: torch.Tensor | None = None, return_inter: bool = False):
         B, L, _ = src_bytes.shape
         x = self.emb(src_bytes, pad_mask)
         aux_total = x.new_zeros(())
         routes = []
-        inter_logits = None
+        inter_list: list[torch.Tensor] = []
         for idx, blk in enumerate(self.layers):
             x, aux, top_idx = blk(x, pad_mask)
             aux_total = aux_total + aux
             if top_idx is not None:
                 routes.append(top_idx)
             if self.cfg.self_cond_ctc and idx == self.cfg.self_cond_layer:
-                x_mid = self.inter_norm(x[:, 3:, :])
-                Lb_mid = x_mid.shape[1]
-                u_mid = F.silu(self.inter_upsample(x_mid)).reshape(B, Lb_mid * self.cfg.upsample, self.cfg.d_refiner)
-                inter_logits = self.inter_head(u_mid)
-                probs = F.softmax(inter_logits, dim=-1).reshape(B, Lb_mid, self.cfg.upsample, self.cfg.dec_vocab).mean(dim=2)
-                cond = self.cond_proj(probs)
-                if pad_mask is not None:
-                    cond = cond.masked_fill(pad_mask[:, 3:].unsqueeze(-1), 0.0)
-                zero_hdr = torch.zeros_like(x[:, :3, :])
-                x = x + torch.cat([zero_hdr, cond], dim=1)
+                x, il1 = self._apply_self_cond(
+                    x, pad_mask, self.inter_norm, self.inter_upsample, self.inter_head, self.cond_proj
+                )
+                inter_list.append(il1)
+            if self.cfg.self_cond_ctc and self.cfg.self_cond_layer2 >= 0 and idx == self.cfg.self_cond_layer2:
+                x, il2 = self._apply_self_cond(
+                    x, pad_mask, self.inter_norm_2, self.inter_upsample_2, self.inter_head_2, self.cond_proj_2
+                )
+                inter_list.append(il2)
         x = self.enc_norm(x)
-        # Drop 3 header control tokens (<bos>, <lang>, <fmt>) before upsampled monotonic expansion
         x_body = x[:, 3:, :]
+        if pad_mask is not None:
+            x_body = x_body.masked_fill(pad_mask[:, 3:].unsqueeze(-1), 0.0)
         Lb = x_body.shape[1]
+        up_pad_mask = (
+            pad_mask[:, 3:].unsqueeze(-1).expand(B, Lb, self.cfg.upsample).reshape(B, Lb * self.cfg.upsample, 1)
+            if pad_mask is not None
+            else None
+        )
         u = F.silu(self.upsample_proj(x_body)).reshape(B, Lb * self.cfg.upsample, self.cfg.d_refiner)
+        if up_pad_mask is not None:
+            u = u.masked_fill(up_pad_mask, 0.0)
         for ref in self.refiners:
-            u = ref(u)
-        logits = self.ctc_head(self.out_norm(u))  # [B, upsample*(L-3), dec_vocab]
+            u = ref(u, up_pad_mask)
+        logits = self.ctc_head(self.out_norm(u))
         if return_inter:
-            return logits, aux_total, routes, inter_logits
+            if not inter_list:
+                return logits, aux_total, routes, None
+            if len(inter_list) == 1:
+                return logits, aux_total, routes, inter_list[0]
+            return logits, aux_total, routes, inter_list
         return logits, aux_total, routes
 
 
@@ -335,7 +385,6 @@ def upcycle_nar_state_dict(
             except (StopIteration, ValueError):
                 pass
 
-        # 3. Warm-init intermediate CTC head from final upsample_proj / ctc_head / enc_norm
         inter_map = {
             "inter_norm.weight": "enc_norm.weight",
             "inter_norm.bias": "enc_norm.bias",
@@ -343,9 +392,26 @@ def upcycle_nar_state_dict(
             "inter_upsample.bias": "upsample_proj.bias",
             "inter_head.weight": "ctc_head.weight",
             "inter_head.bias": "ctc_head.bias",
+            "inter_norm_2.weight": "enc_norm.weight",
+            "inter_norm_2.bias": "enc_norm.bias",
+            "inter_upsample_2.weight": "upsample_proj.weight",
+            "inter_upsample_2.bias": "upsample_proj.bias",
+            "inter_head_2.weight": "ctc_head.weight",
+            "inter_head_2.bias": "ctc_head.bias",
         }
         if k in inter_map and inter_map[k] in src_sd and src_sd[inter_map[k]].shape == dst_t.shape:
             new_sd[k] = src_sd[inter_map[k]].to(dtype=dst_t.dtype, device=dst_t.device).clone()
+            upcycled += 1
+            continue
+
+        # Zero-init residual projections of newly added Refiner blocks so step-0 output matches source exactly
+        if k.startswith("refiners.") and (
+            k.endswith(".pw.weight")
+            or k.endswith(".pw.bias")
+            or k.endswith(".fc2.weight")
+            or k.endswith(".fc2.bias")
+        ):
+            new_sd[k] = torch.zeros_like(dst_t)
             upcycled += 1
             continue
 
@@ -356,14 +422,15 @@ def upcycle_nar_state_dict(
 
 
 class NarOnnxExportWrapper(nn.Module):
-    """Export-clean single-pass inference wrapper: returns argmax token IDs [1, 4*L] directly!"""
+    """Export-clean single-pass inference wrapper supporting dynamic [B, L, 4] batches."""
 
     def __init__(self, model: UniG2PNarModel):
         super().__init__()
         self.model = model
 
     def forward(self, src_bytes: torch.Tensor) -> torch.Tensor:
-        logits, _, _ = self.model(src_bytes, None)
+        pad_mask = src_bytes[:, :, 0] == 0
+        logits, _, _ = self.model(src_bytes, pad_mask)
         return logits.argmax(dim=-1)
 
 
@@ -394,7 +461,13 @@ def export_nar_onnx(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     m_cpu = model.eval().cpu()
     wrap = NarOnnxExportWrapper(m_cpu).eval()
-    dummy = torch.tensor([[[2, 0, 0, 0], [16, 0, 0, 0], [25, 0, 0, 0], [97, 0, 0, 0], [98, 0, 0, 0], [3, 0, 0, 0]]], dtype=torch.int64)
+    dummy = torch.tensor(
+        [
+            [[1, 0, 0, 0], [16, 0, 0, 0], [25, 0, 0, 0], [97, 0, 0, 0], [98, 0, 0, 0], [2, 0, 0, 0]],
+            [[1, 0, 0, 0], [17, 0, 0, 0], [27, 0, 0, 0], [99, 0, 0, 0], [2, 0, 0, 0], [0, 0, 0, 0]],
+        ],
+        dtype=torch.int64,
+    )
 
     with tempfile.TemporaryDirectory() as td:
         fp32_path = Path(td) / "nar_fp32.onnx"
@@ -404,7 +477,7 @@ def export_nar_onnx(
             str(fp32_path),
             input_names=["src_bytes"],
             output_names=["ctc_ids"],
-            dynamic_axes={"src_bytes": {1: "seq"}, "ctc_ids": {1: "out_seq"}},
+            dynamic_axes={"src_bytes": {0: "batch", 1: "seq"}, "ctc_ids": {0: "batch", 1: "out_seq"}},
             opset_version=17,
             do_constant_folding=True,
             dynamo=False,
@@ -427,6 +500,7 @@ def export_nar_onnx(
             "dec_layers": 0,
             "n_heads": m_cpu.cfg.n_heads,
             "head_dim": m_cpu.cfg.d_model // m_cpu.cfg.n_heads,
+            "batched_nar": True,
             "nar_config": asdict(m_cpu.cfg),
         }
         for k, v in (("unig2p.spec", json.dumps(spec, ensure_ascii=False)), ("unig2p.meta", json.dumps(meta))):

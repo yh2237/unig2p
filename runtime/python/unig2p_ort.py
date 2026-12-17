@@ -7,11 +7,9 @@ import re
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Sequence
+from typing import Iterator, Sequence
 
 import numpy as np
-
-from unig2p_norm import normalize_for_g2p
 
 
 _ARPA_VOWELS = frozenset(
@@ -83,7 +81,48 @@ def repair_arpabet(text: str) -> str:
             if not matched:
                 i += 1
         out.extend(seg)
-    return " ".join(out)
+    # Collapse empty slash runs (e.g. "/ /") and strip dangling edge slashes.
+    cleaned: list[str] = []
+    for tok in out:
+        if tok == "/" and (not cleaned or cleaned[-1] == "/"):
+            continue
+        cleaned.append(tok)
+    while cleaned and cleaned[-1] == "/":
+        cleaned.pop()
+    return " ".join(cleaned)
+
+
+_EMOJI_CTRL_RE = re.compile(
+    r"(?:[0-9#*]\ufe0f?\u20e3|[\u200d\u20e3\ufe0e\ufe0f\u231a-\u23ff\u2b00-\u2bff\U0001f000-\U0001faff\U00002600-\U000027bf])"
+)
+_FW_ALNUM_TRANS = str.maketrans(
+    "０１２３４５６７８９ＡＢＣＤＥＦＧＨＩＪＫＬＭＮＯＰＱＲＳＴＵＶＷＸＹＺａｂｃｄｅｆｇｈｉｊｋｌｍｎｏｐｑｒｓｔｕｖｗｘｙｚ",
+    "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+)
+_FW_ALL_TRANS = str.maketrans(
+    {chr(c): chr(c - 0xFEE0) for c in range(0xFF01, 0xFF5F)} | {"\u3000": " "}
+)
+_ABBREV_END_RE = re.compile(r"\b(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|vs|etc|e\.g|i\.e)\.$", re.IGNORECASE)
+
+
+def _sanitize_input(text: str, lang: str) -> str:
+    stripped = _EMOJI_CTRL_RE.sub("", text)
+    if stripped != text:
+        text = re.sub(r"[ \t]{2,}", " ", stripped).strip()
+    if lang not in ("ja", "zh", "yue", "ko"):
+        text = text.translate(_FW_ALL_TRANS)
+    else:
+        text = text.translate(_FW_ALNUM_TRANS)
+    return text
+
+
+def _clean_kana_accent(text: str) -> str:
+    if not text:
+        return text
+    text = re.sub(r"'{2,}", "'", text)
+    text = re.sub(r"[ \t]*/[ \t]*", " / ", text)
+    text = re.sub(r"[ \t]{2,}", " ", text)
+    return text.strip()
 
 
 def text_segments(text: str, lang: str, fmt: str):
@@ -125,6 +164,49 @@ def text_segments(text: str, lang: str, fmt: str):
 class OverrideRule:
     surface: str
     reading: str
+
+
+def load_overrides(path: str | Path) -> list[OverrideRule]:
+    """Load override rules from a JSON, TSV, or KEY=VALUE text file."""
+    p = Path(path)
+    text = p.read_text(encoding="utf-8")
+    if p.suffix.lower() == ".json":
+        data = json.loads(text)
+        if isinstance(data, dict):
+            pairs = list(data.items())
+        elif isinstance(data, list):
+            pairs = []
+            for item in data:
+                if not isinstance(item, dict) or "surface" not in item or "reading" not in item:
+                    raise ValueError("JSON override list entries need 'surface' and 'reading' keys")
+                pairs.append((item["surface"], item["reading"]))
+        else:
+            raise ValueError("JSON override dictionary must be an object or a list of objects")
+        rules: list[OverrideRule] = []
+        for surface, reading in pairs:
+            if not isinstance(surface, str) or not isinstance(reading, str) or not surface or not reading:
+                raise ValueError("Override surfaces and readings must be non-empty strings")
+            rules.append(OverrideRule(surface, reading))
+        return rules
+
+    rules = []
+    for lineno, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "\t" in line:
+            surface, reading = line.split("\t", 1)
+        elif "=" in line:
+            surface, reading = line.split("=", 1)
+        else:
+            raise ValueError(
+                f"Invalid override line {lineno}: expected SURFACE<TAB>READING or SURFACE=READING"
+            )
+        surface, reading = surface.strip(), reading.strip()
+        if not surface or not reading:
+            raise ValueError(f"Invalid override line {lineno}: empty surface or reading")
+        rules.append(OverrideRule(surface, reading))
+    return rules
 
 
 class UniG2POnnx:
@@ -303,6 +385,42 @@ class UniG2POnnx:
                 out.append(self.id_to_token[tid])
         flush()
         return "".join(out)
+
+    def _supports_batched_nar(self) -> bool:
+        return bool(self.is_nar and self.single is not None and self.meta.get("batched_nar"))
+
+    def _generate_ids_batch(
+        self,
+        texts: Sequence[str],
+        lang: str,
+        fmt: str,
+        overrides: Sequence[OverrideRule] | None = None,
+        max_len: int | None = None,
+    ) -> list[list[int]]:
+        if not texts:
+            return []
+        if max_len is not None and not 1 <= max_len <= 512:
+            raise ValueError("max_len must be in [1, 512]")
+        srcs = [self._encode_input(text, lang, fmt, overrides=overrides) for text in texts]
+        max_src_len = max(src.shape[1] for src in srcs)
+        batch = np.zeros((len(srcs), max_src_len, 4), dtype=np.int64)
+        for row, src in enumerate(srcs):
+            batch[row, : src.shape[1]] = src[0]
+        raw_batch = self.single.run(["ctc_ids"], {"src_bytes": batch})[0]
+        upsample = int((self.meta.get("nar_config") or {}).get("upsample", 6))
+        results: list[list[int]] = []
+        for row, src in enumerate(srcs):
+            raw_ids = raw_batch[row, : (src.shape[1] - 3) * upsample].tolist()
+            result = [self.dec_bos]
+            prev = -1
+            for token in raw_ids:
+                if token != prev:
+                    if token != self.dec_pad:
+                        result.append(token)
+                    prev = token
+            result.append(self.dec_eos)
+            results.append(result)
+        return results
 
     def generate_ids(
         self,
@@ -582,6 +700,29 @@ class UniG2POnnx:
             result += separators[len(outputs) - 1]
         return result
 
+    def _validate_lang_fmt(self, lang: str, fmt: str) -> None:
+        if hasattr(self, "langs") and lang not in self.langs:
+            raise ValueError(
+                f"Unsupported language {lang!r}. Supported: {sorted(self.langs)}"
+            )
+        if hasattr(self, "formats") and fmt not in self.formats:
+            raise ValueError(
+                f"Unsupported format {fmt!r}. Supported: {sorted(self.formats)}"
+            )
+
+    def _postprocess(self, text: str, fmt: str, repair: bool) -> str:
+        if repair:
+            text = "\n".join(
+                repair_arpabet(line) if line.strip() else ""
+                for line in text.split("\n")
+            )
+        elif fmt == "kana_accent" and self.is_nar:
+            text = "\n".join(
+                _clean_kana_accent(line) if line.strip() else ""
+                for line in text.split("\n")
+            )
+        return text
+
     def _predict_chunks(
         self,
         chunks: Sequence[str],
@@ -590,16 +731,104 @@ class UniG2POnnx:
         fmt: str,
         overrides: Sequence[OverrideRule] | None,
         max_len: int | None,
+        exact: bool = True,
     ) -> str:
-        outputs = [
-            self._decode_ids(
-                self.generate_ids(chunk, lang, fmt, overrides=overrides, max_len=max_len)
-            )
-            if chunk
-            else ""
-            for chunk in chunks
-        ]
+        if not exact and len(chunks) > 1 and self._supports_batched_nar():
+            outputs = [""] * len(chunks)
+            active = [i for i, chunk in enumerate(chunks) if chunk]
+            if active:
+                ids_list = self._generate_ids_batch(
+                    [chunks[i] for i in active],
+                    lang,
+                    fmt,
+                    overrides=overrides,
+                    max_len=max_len,
+                )
+                for i, ids in zip(active, ids_list):
+                    outputs[i] = self._decode_ids(ids)
+        else:
+            outputs = [
+                self._decode_ids(
+                    self.generate_ids(chunk, lang, fmt, overrides=overrides, max_len=max_len)
+                )
+                if chunk
+                else ""
+                for chunk in chunks
+            ]
         return self._join_chunk_outputs(outputs, separators)
+
+    def _plan_single_line(
+        self,
+        line: str,
+        lang: str,
+        fmt: str,
+        overrides: Sequence[OverrideRule] | None,
+        normalize: bool,
+    ) -> list[tuple[str, list[str], list[str], Sequence[OverrideRule] | None]]:
+        if not line or not line.strip():
+            return []
+        line = _sanitize_input(line, lang)
+        if not line.strip():
+            return []
+        budget = self.enc_max_len - 4  # <bos>, <lang>, <fmt>, <eos>
+        if not self.is_nar and not overrides and (lang, fmt) == ("ko", "ipa"):
+            segments = []
+            for sep, part in text_segments(line, lang, fmt):
+                if len(self._norm(part)) <= budget:
+                    chunks, separators = [part], [""]
+                else:
+                    chunks, separators = self._plan_chunks(part, None)
+                segments.append((sep, chunks, separators, None))
+            return segments
+        normalized = self._norm(line)
+        if not overrides:
+            if len(normalized) <= budget:
+                chunks, separators = [line], [""]
+            else:
+                chunks, separators = self._plan_chunks_from_units(
+                    normalized, self._build_chunk_units(normalized, None)
+                )
+            return [("", chunks, separators, None)]
+        units = self._build_chunk_units(normalized, overrides)
+        if sum(cost for _, cost, _ in units) <= budget:
+            chunks, separators = [line], [""]
+        else:
+            chunks, separators = self._plan_chunks_from_units(normalized, units)
+        return [("", chunks, separators, overrides)]
+
+    def _plan_prediction(
+        self,
+        text: str,
+        lang: str,
+        fmt: str,
+        overrides: Sequence[OverrideRule] | None = None,
+        normalize: bool = True,
+    ) -> tuple[list[tuple[str, list[str], list[str], Sequence[OverrideRule] | None]], bool]:
+        self._validate_lang_fmt(lang, fmt)
+        if not text or not text.strip():
+            return [], False
+        repair = (not overrides) and fmt == "arpabet" and self.is_nar
+        if "\n" not in text and "\r" not in text:
+            return self._plan_single_line(text, lang, fmt, overrides, normalize), repair
+
+        # Split on line breaks so raw \r/\n bytes never enter the neural model.
+        pieces = re.split(r"(\r\n|\r|\n)", text)
+        all_segments: list[tuple[str, list[str], list[str], Sequence[OverrideRule] | None]] = []
+        pending_nl = ""
+        for idx, piece in enumerate(pieces):
+            if idx % 2 == 1:
+                if all_segments:
+                    pending_nl += "\n"
+                continue
+            line_segs = self._plan_single_line(piece, lang, fmt, overrides, normalize)
+            if not line_segs:
+                continue
+            if pending_nl:
+                first_sep, c, s, o = line_segs[0]
+                line_segs[0] = (pending_nl + first_sep, c, s, o)
+                pending_nl = ""
+            all_segments.extend(line_segs)
+        return all_segments, repair
 
     def predict(
         self,
@@ -610,52 +839,103 @@ class UniG2POnnx:
         max_len: int | None = None,
         normalize: bool = True,
     ) -> str:
-        if not text:
+        segments, repair = self._plan_prediction(
+            text, lang, fmt, overrides=overrides, normalize=normalize
+        )
+        if not segments:
             return ""
-        if normalize and self.is_nar:
-            text = normalize_for_g2p(text, lang, fmt, overrides=overrides)
-        budget = self.enc_max_len - 4  # <bos>, <lang>, <fmt>, <eos>
-        if not overrides and (lang, fmt) == ("ko", "ipa"):
-            parts: list[str] = []
-            for sep, part in text_segments(text, lang, fmt):
-                if len(self._norm(part)) <= budget:
-                    decoded = self._decode_ids(
-                        self.generate_ids(part, lang, fmt, max_len=max_len)
-                    )
-                else:
-                    chunks, separators = self._plan_chunks(part, None)
-                    decoded = self._predict_chunks(
-                        chunks, separators, lang, fmt, None, max_len
-                    )
-                parts.append(sep + decoded)
-            return "".join(parts)
-        normalized = self._norm(text)
-        if not overrides:
-            if len(normalized) <= budget:
-                res = self._decode_ids(
-                    self.generate_ids(text, lang, fmt, max_len=max_len)
-                )
-            else:
-                chunks, separators = self._plan_chunks_from_units(
-                    normalized, self._build_chunk_units(normalized, None)
-                )
-                res = self._predict_chunks(
-                    chunks, separators, lang, fmt, None, max_len
-                )
-            if fmt == "arpabet" and self.is_nar:
-                return repair_arpabet(res)
-            return res
-        units = self._build_chunk_units(normalized, overrides)
-        if sum(cost for _, cost, _ in units) <= budget:
-            return self._decode_ids(
-                self.generate_ids(
-                    text, lang, fmt, overrides=overrides, max_len=max_len
+        parts: list[str] = []
+        for sep, chunks, separators, seg_overrides in segments:
+            parts.append(
+                sep + self._predict_chunks(
+                    chunks, separators, lang, fmt, seg_overrides, max_len, exact=True
                 )
             )
-        chunks, separators = self._plan_chunks_from_units(normalized, units)
-        return self._predict_chunks(
-            chunks, separators, lang, fmt, overrides, max_len
-        )
+        result = "".join(parts)
+        return self._postprocess(result, fmt, repair)
+
+    def predict_stream(
+        self,
+        text: str,
+        lang: str,
+        fmt: str,
+        overrides: Sequence[OverrideRule] | None = None,
+        max_len: int | None = None,
+        normalize: bool = True,
+    ) -> Iterator[str]:
+        self._validate_lang_fmt(lang, fmt)
+        if not text or not text.strip():
+            return
+        space_fmt = fmt in ("arpabet", "ipa", "pinyin", "pinyin_pron", "romaji")
+        emitted = False
+        pending_nl = 0
+        for raw_seg in self._split_stream_segments(text):
+            nl_count = raw_seg.replace("\r\n", "\n").replace("\r", "\n").count("\n")
+            body = raw_seg.strip()
+            if not body:
+                if nl_count and emitted:
+                    pending_nl += nl_count
+                continue
+            out = self.predict(
+                body,
+                lang,
+                fmt,
+                overrides=overrides,
+                max_len=max_len,
+                normalize=normalize,
+            )
+            if not out:
+                continue
+            prefix = ""
+            if emitted:
+                if pending_nl:
+                    prefix = "\n" * pending_nl
+                elif fmt == "kana_accent":
+                    prefix = " / "
+                elif space_fmt:
+                    prefix = " "
+            yield prefix + out
+            emitted = True
+            pending_nl = nl_count
+
+    @staticmethod
+    def _split_stream_segments(text: str) -> Iterator[str]:
+        closing = set("\"'”’」』）)]】》〉〕")
+        sentence_end = set("。！？!?")
+        start = 0
+        i = 0
+        n = len(text)
+        while i < n:
+            ch = text[i]
+            is_period = (
+                ch == "."
+                and (
+                    i + 1 == n
+                    or text[i + 1].isspace()
+                    or text[i + 1] in closing
+                    or text[i + 1] in ".!?"
+                )
+                and not _ABBREV_END_RE.search(text[start : i + 1])
+            )
+            if ch in sentence_end or is_period:
+                i += 1
+                while i < n and (text[i] in sentence_end or text[i] == "."):
+                    i += 1
+                while i < n and text[i] in closing:
+                    i += 1
+                while i < n and text[i].isspace() and text[i] not in "\r\n":
+                    i += 1
+                yield text[start:i]
+                start = i
+            elif ch in "\r\n":
+                while i < n and text[i] in "\r\n":
+                    i += 1
+                yield text[start:i]
+                start = i
+            else:
+                i += 1
+        if start < n:
+            yield text[start:]
 
     def predict_batch(
         self,
@@ -665,17 +945,53 @@ class UniG2POnnx:
         overrides: Sequence[OverrideRule] | None = None,
         max_len: int | None = None,
         normalize: bool = True,
+        batch_size: int = 16,
+        exact: bool = True,
     ) -> list[str]:
-        return [
-            self.predict(
-                text,
-                lang,
-                fmt,
-                overrides=overrides,
-                max_len=max_len,
-                normalize=normalize,
+        self._validate_lang_fmt(lang, fmt)
+        if batch_size < 1:
+            raise ValueError("batch_size must be >= 1")
+        results = [""] * len(texts)
+        decoded_by_text = []
+        repairs: list[bool] = []
+        pending: list[tuple[int, int, int, str, Sequence[OverrideRule] | None]] = []
+        for i, text in enumerate(texts):
+            segments, repair = self._plan_prediction(
+                text, lang, fmt, overrides=overrides, normalize=normalize
             )
-            if text
-            else ""
-            for text in texts
-        ]
+            decoded_segments = []
+            for s_idx, (sep, chunks, separators, seg_overrides) in enumerate(segments):
+                decoded = [""] * len(chunks)
+                for c_idx, chunk in enumerate(chunks):
+                    if chunk:
+                        pending.append((i, s_idx, c_idx, chunk, seg_overrides))
+                decoded_segments.append((sep, separators, decoded))
+            decoded_by_text.append(decoded_segments)
+            repairs.append(repair)
+        if pending:
+            if not exact and self._supports_batched_nar():
+                for start in range(0, len(pending), batch_size):
+                    batch = pending[start : start + batch_size]
+                    ids_list = self._generate_ids_batch(
+                        [item[3] for item in batch],
+                        lang,
+                        fmt,
+                        overrides=batch[0][4],
+                        max_len=max_len,
+                    )
+                    for (i, s_idx, c_idx, _, _), ids in zip(batch, ids_list):
+                        decoded_by_text[i][s_idx][2][c_idx] = self._decode_ids(ids)
+            else:
+                for i, s_idx, c_idx, chunk, seg_overrides in pending:
+                    decoded_by_text[i][s_idx][2][c_idx] = self._decode_ids(
+                        self.generate_ids(
+                            chunk, lang, fmt, overrides=seg_overrides, max_len=max_len
+                        )
+                    )
+        for i, decoded_segments in enumerate(decoded_by_text):
+            parts = []
+            for sep, separators, decoded in decoded_segments:
+                parts.append(sep + self._join_chunk_outputs(decoded, separators))
+            result = "".join(parts)
+            results[i] = self._postprocess(result, fmt, repairs[i])
+        return results
